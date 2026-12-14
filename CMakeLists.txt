@@ -3,7 +3,7 @@
 ################################################################################
 
 cmake_minimum_required( VERSION 3.12 )
-project( gsibec VERSION 1.5.1 LANGUAGES Fortran )
+project( gsibec VERSION 1.5.1 LANGUAGES Fortran C)
 
 ## Ecbuild integration
 set( ECBUILD_DEFAULT_BUILD_TYPE Release )
@@ -34,7 +34,10 @@ else()
 endif()
 
 find_package( jedicmake QUIET )  # Prefer find modules from jedi-cmake
-find_package( MPI REQUIRED COMPONENTS Fortran )
+find_package( MPI REQUIRED COMPONENTS C Fortran )
+if( OPENMP )
+    find_package( OpenMP COMPONENTS C Fortran )
+endif()
 find_package( NetCDF REQUIRED COMPONENTS Fortran )
 
 # NCEP spectral library (optional)

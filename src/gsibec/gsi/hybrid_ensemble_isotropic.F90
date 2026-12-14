@@ -87,7 +87,8 @@ module hybrid_ensemble_isotropic
 !
 !$$$ end documentation block
 
-  use m_kinds, only: r_kind,i_kind,r_single
+  use, intrinsic :: iso_c_binding, only: c_ptr, c_null_ptr, c_size_t, c_f_pointer, c_associated
+  use m_kinds, only: r_kind,i_kind,i_long,r_single,r_double
   use m_mpimod, only: mype
   use gsi_bundlemod, only: gsi_bundlecreate
   use gsi_bundlemod, only: gsi_bundleset
@@ -179,6 +180,12 @@ module hybrid_ensemble_isotropic
 
   real(r_kind),allocatable,dimension(:,:,:)   :: spread2d
   real(r_kind),allocatable,dimension(:,:,:,:) :: spread3d
+
+  ! Persistent pinned workspaces for zero-copy grd_loc transpose in bkgcov_a_en_new_factorization
+  type(c_ptr), save :: c_a_en_work_persist = c_null_ptr
+  real(r_kind), pointer, contiguous, save :: a_en_work_4d(:,:,:,:) => null()
+  real(r_kind), pointer, contiguous, save :: a_en_work_1d(:)       => null()
+  real(r_kind), allocatable, save         :: hwork_persist(:,:,:,:)
 
 !    following is for special subdomain to slab variables used when internally generating ensemble members
 
@@ -1705,27 +1712,6 @@ end subroutine normal_new_factorization_rf_y
   end subroutine rescale_ensemble_rh_perturbations
 
   subroutine destroy_ensemble
-!$$$  subprogram documentation block
-!                .      .    .                                       .
-! subprogram:    destroy_ensemble       deallocate space for ensembles
-!   prgmmr: parrish          org: np22                date: 2009-06-16
-!
-! abstract: deallocate space for ensemble perturbations used with the 
-!             hybrid ensemble option.
-!
-! program history log:
-!   2009-06-16  parrish
-!   2011-02-28  parrish, replace specific ensemble perturbation arrays with pseudo-bundle en_perts array
-!
-!   input argument list:
-!
-!   output argument list:
-!
-! attributes:
-!   language: f90
-!   machine:  ibm RS/6000 SP
-!
-!$$$
     use hybrid_ensemble_parameters, only: l_hyb_ens,n_ens,ntlevs_ens
     use hybrid_ensemble_parameters, only: en_perts,ps_bar
     implicit none
@@ -1733,6 +1719,7 @@ end subroutine normal_new_factorization_rf_y
     integer(i_kind) istatus,n,m
 
     if(l_hyb_ens) then
+       call free_grd_loc_persist_ws_()
        do m=1,ntlevs_ens
           do n=1,n_ens
              call gsi_bundleunset(en_perts(n,m),istatus)
@@ -1746,7 +1733,6 @@ end subroutine normal_new_factorization_rf_y
        deallocate(en_perts)
     end if
     return
-
   end subroutine destroy_ensemble
 
   subroutine ensemble_forward_model(cvec,a_en,ibin)
@@ -3586,34 +3572,7 @@ subroutine bkerror_a_en(gradx,grady)
 end subroutine bkerror_a_en
 
 subroutine bkgcov_a_en_new_factorization(a_en)
-!$$$  subprogram documentation block
-!                .      .    .                                       .
-! subprogram:    bkgcov_a_en copy of bkgcov for hybrid ens var a_en 
-!   prgmmr: parrish        org: np22                date: 2009-09-17
-!
-! abstract: copy of bkgcov to apply localization with recursive filters
-!            to hybrid ensemble control variable a_en.
-!
-! program history log:
-!   2009-09-17  parrish
-!   2010-02-20  parrish, adapt for dual resolution
-!   2010-05-21  todling, update to use bundle
-!   2010-07-02  parrish, modify arguments to call sf_xy to allow for vertical variation
-!                 of horizontal localization length
-!
-!   input argument list:
-!     a_en     - control variable for ensemble contribution to background error
-!     nlevs    - number of vertical levels for smoothing
-!
-!   output argument list:
-!                 all after smoothing, combining scales
-!     a_en     - control variable for ensemble contribution to background error
-!
-! attributes:
-!   language: f90
-!   machine:  ibm RS/6000 SP
-!$$$
-  use m_kinds, only: r_kind,i_kind
+  use m_kinds, only: r_kind,i_kind,i_long
   use gridmod, only: regional
   use hybrid_ensemble_parameters, only: n_ens,grd_loc
   use general_sub2grid_mod, only: general_sub2grid,general_grid2sub
@@ -3622,16 +3581,10 @@ subroutine bkgcov_a_en_new_factorization(a_en)
 
   implicit none
 
-! Passed Variables
-! real(r_kind),dimension(grd_loc%latlon1n,n_ens),intent(inout) :: a_en
   type(gsi_bundle),intent(inout) :: a_en(n_ens)
 
-! Local Variables
-  integer(i_kind) ii,k,iflg,iadvance,iback,is,ie,ipnt,istatus
-  real(r_kind) hwork(grd_loc%inner_vars,grd_loc%nlat,grd_loc%nlon,grd_loc%kbegin_loc:grd_loc%kend_alloc)
-  real(r_kind),allocatable,dimension(:):: a_en_work
-
-  iflg=1
+  integer(i_kind) :: k,iadvance,iback,ipnt,istatus,ndim_1
+  integer(i_long) :: is,ie
 
   call gsi_bundlegetpointer(a_en(1),'a_en',ipnt,istatus)
   if(istatus/=0) then
@@ -3639,54 +3592,50 @@ subroutine bkgcov_a_en_new_factorization(a_en)
      call stop2(999)
   endif
 
-! Apply vertical smoother on each ensemble member
-! To avoid my having to touch the general sub2grid and grid2sub,
-! get copy for ensemble components to work array
-  allocate(a_en_work(n_ens*a_en(1)%ndim),stat=istatus)
-  if(istatus/=0) then
-     write(6,*)'bkgcov_a_en_new_factorization: trouble in alloc(a_en_work)'
-     call stop2(999)
-  endif
+  ! Lazy safety guard if bkgcov_a_en is ever called before init_grd_loc_persist_ws_
+  if (.not. c_associated(c_a_en_work_persist)) then
+     call init_grd_loc_persist_ws_()
+  end if
+
+  ndim_1 = a_en(1)%ndim
+
+! Apply vertical smoother on each ensemble member & pack into persistent pinned workspace
   iadvance=1 ; iback=2
-!$omp parallel do schedule(dynamic,1) private(k,ii,is,ie)
+!$omp parallel do schedule(static) private(k,is,ie)
   do k=1,n_ens
      call new_factorization_rf_z(a_en(k)%r3(ipnt)%q,iadvance,iback)
-     ii=(k-1)*a_en(1)%ndim
-     is=ii+1
-     ie=ii+a_en(1)%ndim
-     a_en_work(is:ie)=a_en(k)%values(1:a_en(k)%ndim)
+     is = int(k-1, i_long) * int(ndim_1, i_long) + 1_i_long
+     ie = is + int(ndim_1, i_long) - 1_i_long
+     a_en_work_1d(is:ie) = a_en(k)%values(1:ndim_1)
   enddo
 
 ! Convert from subdomain to full horizontal field distributed among processors
-  call general_sub2grid(grd_loc,a_en_work,hwork)
+  call general_sub2grid(grd_loc,a_en_work_4d,hwork_persist)
 
 ! Apply horizontal smoother for number of horizontal scales
   if(regional) then
      iadvance=1 ; iback=2
-     call new_factorization_rf_x(hwork,iadvance,iback,grd_loc%kend_loc+1-grd_loc%kbegin_loc)
-     call new_factorization_rf_y(hwork,iadvance,iback,grd_loc%kend_loc+1-grd_loc%kbegin_loc)
+     call new_factorization_rf_x(hwork_persist,iadvance,iback,grd_loc%kend_loc+1-grd_loc%kbegin_loc)
+     call new_factorization_rf_y(hwork_persist,iadvance,iback,grd_loc%kend_loc+1-grd_loc%kbegin_loc)
      iadvance=2 ; iback=1
-     call new_factorization_rf_y(hwork,iadvance,iback,grd_loc%kend_loc+1-grd_loc%kbegin_loc)
-     call new_factorization_rf_x(hwork,iadvance,iback,grd_loc%kend_loc+1-grd_loc%kbegin_loc)
+     call new_factorization_rf_y(hwork_persist,iadvance,iback,grd_loc%kend_loc+1-grd_loc%kbegin_loc)
+     call new_factorization_rf_x(hwork_persist,iadvance,iback,grd_loc%kend_loc+1-grd_loc%kbegin_loc)
   else
-     call sf_xy(hwork,grd_loc%kbegin_loc,grd_loc%kend_loc)
+     call sf_xy(hwork_persist,grd_loc%kbegin_loc,grd_loc%kend_loc)
   end if
 
-! Put back onto subdomains
-  call general_grid2sub(grd_loc,hwork,a_en_work)
+! Put back onto subdomains (Zero-Copy directly into a_en_work_4d when PersistP2P is active!)
+  call general_grid2sub(grd_loc,hwork_persist,a_en_work_4d)
 
-! Retrieve ensemble components from long vector
-! Apply vertical smoother on each ensemble member
+! Retrieve ensemble components & apply adjoint vertical smoother
   iadvance=2 ; iback=1
-!$omp parallel do schedule(dynamic,1) private(k,ii,is,ie)
+!$omp parallel do schedule(static) private(k,is,ie)
   do k=1,n_ens
-     ii=(k-1)*a_en(1)%ndim
-     is=ii+1
-     ie=ii+a_en(1)%ndim
-     a_en(k)%values(1:a_en(k)%ndim)=a_en_work(is:ie)
+     is = int(k-1, i_long) * int(ndim_1, i_long) + 1_i_long
+     ie = is + int(ndim_1, i_long) - 1_i_long
+     a_en(k)%values(1:ndim_1) = a_en_work_1d(is:ie)
      call new_factorization_rf_z(a_en(k)%r3(ipnt)%q,iadvance,iback)
   enddo
-  deallocate(a_en_work)
 
   return
 end subroutine bkgcov_a_en_new_factorization
@@ -4008,6 +3957,7 @@ subroutine hybens_grid_setup
   allocate(vector(num_fields))
   vector=.false.
   call general_sub2grid_create_info(grd_loc,inner_vars,nlat_ens,nlon_ens,nsig,num_fields,regional,vector)
+  call init_grd_loc_persist_ws_()
   num_fields=max(0,nc3d)*nsig+max(0,nc2d)
   deallocate(vector)
   allocate(vector(num_fields))
@@ -5272,5 +5222,118 @@ subroutine ens_iterate_update(jiter)
 
 end subroutine ens_iterate_update
 #endif /* USE_ALL_ORIGINAL */
+
+subroutine init_grd_loc_persist_ws_
+  use hybrid_ensemble_parameters, only: grd_loc
+  use general_sub2grid_mod, only: general_sub2grid_init_comm, GSI_COMM_AUTO, &
+                                  gsi_persist_alloc_bytes
+  implicit none
+
+  integer(i_long)   :: tot_elems
+  integer(c_size_t) :: elem_bytes, nbytes
+  integer(i_kind)   :: k
+  real(r_double), pointer, contiguous :: ptr_r8(:,:,:,:) => null()
+  real(r_single), pointer, contiguous :: ptr_r4(:,:,:,:) => null()
+
+  call free_grd_loc_persist_ws_()
+  if (grd_loc%num_fields <= 0) return
+
+  tot_elems  = int(max(1, grd_loc%inner_vars), i_long) * int(max(1, grd_loc%lat2), i_long) * &
+               int(max(1, grd_loc%lon2), i_long)       * int(max(1, grd_loc%num_fields), i_long)
+  elem_bytes = int(storage_size(0.0_r_kind) / 8, c_size_t)
+  nbytes     = int(tot_elems, c_size_t) * elem_bytes
+
+  c_a_en_work_persist = gsi_persist_alloc_bytes(nbytes)
+  call c_f_pointer(c_a_en_work_persist, a_en_work_4d, &
+                   [grd_loc%inner_vars, grd_loc%lat2, grd_loc%lon2, grd_loc%num_fields])
+  call c_f_pointer(c_a_en_work_persist, a_en_work_1d, [tot_elems])
+
+  allocate(hwork_persist(grd_loc%inner_vars, grd_loc%nlat, grd_loc%nlon, &
+                         grd_loc%kbegin_loc:grd_loc%kend_alloc))
+
+  !$omp parallel do schedule(static) private(k)
+  do k = 1, grd_loc%num_fields
+     a_en_work_4d(:, :, :, k) = 0.0_r_kind
+  end do
+
+  !$omp parallel do schedule(static) private(k)
+  do k = grd_loc%kbegin_loc, grd_loc%kend_alloc
+     hwork_persist(:, :, :, k) = 0.0_r_kind
+  end do
+
+  if (r_kind == r_double) then
+     call c_f_pointer(c_a_en_work_persist, ptr_r8, &
+                      [grd_loc%inner_vars, grd_loc%lat2, grd_loc%lon2, grd_loc%num_fields])
+     call general_sub2grid_init_comm(grd_loc, GSI_COMM_AUTO, p2p_throttle=16, &
+                                     use_r8=.true., use_r4=.false., ext_g2s_r8=ptr_r8)
+  else if (r_kind == r_single) then
+     call c_f_pointer(c_a_en_work_persist, ptr_r4, &
+                      [grd_loc%inner_vars, grd_loc%lat2, grd_loc%lon2, grd_loc%num_fields])
+     call general_sub2grid_init_comm(grd_loc, GSI_COMM_AUTO, p2p_throttle=16, &
+                                     use_r8=.false., use_r4=.true., ext_g2s_r4=ptr_r4)
+  end if
+end subroutine init_grd_loc_persist_ws_
+
+#ifdef USE_BELT_ONLY
+subroutine init_grd_loc_persist_ws_
+  use hybrid_ensemble_parameters, only: grd_loc
+  use general_sub2grid_mod, only: general_sub2grid_init_comm, GSI_COMM_AUTO, &
+                                  gsi_persist_alloc_bytes
+  implicit none
+
+  integer(i_long)   :: tot_elems
+  integer(c_size_t) :: elem_bytes, nbytes
+  integer(i_kind)   :: k
+
+  call free_grd_loc_persist_ws_()
+  if (grd_loc%num_fields <= 0) return
+
+  tot_elems  = int(max(1, grd_loc%inner_vars), i_long) * int(max(1, grd_loc%lat2), i_long) * &
+               int(max(1, grd_loc%lon2), i_long)       * int(max(1, grd_loc%num_fields), i_long)
+  elem_bytes = int(storage_size(0.0_r_kind) / 8, c_size_t)
+  nbytes     = int(tot_elems, c_size_t) * elem_bytes
+
+  c_a_en_work_persist = gsi_persist_alloc_bytes(nbytes)
+  call c_f_pointer(c_a_en_work_persist, a_en_work_4d, &
+                   [grd_loc%inner_vars, grd_loc%lat2, grd_loc%lon2, grd_loc%num_fields])
+  call c_f_pointer(c_a_en_work_persist, a_en_work_1d, [tot_elems])
+
+  allocate(hwork_persist(grd_loc%inner_vars, grd_loc%nlat, grd_loc%nlon, &
+                         grd_loc%kbegin_loc:grd_loc%kend_alloc))
+
+  ! Parallel OpenMP NUMA first-touch matching static k-schedules
+  !$omp parallel do schedule(static) private(k)
+  do k = 1, grd_loc%num_fields
+     a_en_work_4d(:, :, :, k) = 0.0_r_kind
+  end do
+
+  !$omp parallel do schedule(static) private(k)
+  do k = grd_loc%kbegin_loc, grd_loc%kend_alloc
+     hwork_persist(:, :, :, k) = 0.0_r_kind
+  end do
+
+#ifdef _REAL4_
+  call general_sub2grid_init_comm(grd_loc, GSI_COMM_AUTO, p2p_throttle=16, &
+                                  use_r8=.false., use_r4=.true., ext_g2s_r4=a_en_work_4d)
+#else
+  call general_sub2grid_init_comm(grd_loc, GSI_COMM_AUTO, p2p_throttle=16, &
+                                  use_r8=.true., use_r4=.false., ext_g2s_r8=a_en_work_4d)
+#endif
+end subroutine init_grd_loc_persist_ws_
+#endif
+
+subroutine free_grd_loc_persist_ws_
+  use hybrid_ensemble_parameters, only: grd_loc
+  use general_sub2grid_mod, only: general_sub2grid_free_comm, gsi_persist_free_bytes
+  implicit none
+
+  if (grd_loc%lallocated) call general_sub2grid_free_comm(grd_loc)
+  nullify(a_en_work_4d, a_en_work_1d)
+  if (c_associated(c_a_en_work_persist)) then
+     call gsi_persist_free_bytes(c_a_en_work_persist)
+     c_a_en_work_persist = c_null_ptr
+  end if
+  if (allocated(hwork_persist)) deallocate(hwork_persist)
+end subroutine free_grd_loc_persist_ws_
 
 end module hybrid_ensemble_isotropic

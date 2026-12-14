@@ -1,70 +1,19 @@
 module general_sub2grid_mod
 !$$$   module documentation block
 !                .      .    .                                       .
-! module:    generic_sub2grid_mod  generalized sub2grid and grid2sub style routines
+! module:    general_sub2grid_mod  generalized sub2grid and grid2sub style routines
 !   prgmmr: parrish          org: np22                date: 2010-02-05
 !
-! abstract: This module contains generalized sub2grid and grid2sub like routines
-!             which are largely independent of other gsi routines/modules.
-!             This has been created first to allow easier introduction of dual
-!             resolution capability for the hybrid ensemble option.  But
-!             it may be used eventually to replace most of the specialized
-!             sub2grid/grid2sub routines.
-!             NOTE: Since this will initially be used only for ensemble space
-!             where it is not necessary to have haloes on subdomains, the
-!             routine general_grid2sub_ strips off the haloes from the output,
-!             while still including them internally.  They are included internally
-!             since this version still uses the same computation of mpi_alltoallv
-!             arguments used for existing grid2sub routine.  Also, the input for
-!             general_sub2grid_ has no halo.
-!             The initial use for this module will be to manipulate fields of ensemble
-!             perturbations as required when running GSI with the hybrid ensemble mode
-!             turned on.  In this case, the haloes are not required.
-!             To make this a more useful generalized code, later add option of halo size,
-!             from 0 to any value.
-!
-! program history log:
-!   2010-02-05  parrish, initial documentation
-!   2010-03-02  parrish - restore halo to size 1 and duplicate what is in current sub2grid/grid2sub.
-!                         also, make sure that periodic and periodic_s are properly specified.
-!                         there is a bug in existing use of periodic when running in regional mode.
-!                         periodic should always be false when regional=.true.  this has been
-!                         corrected in this version.
-!   2010-03-11  parrish - add parameter kend_alloc to type sub2grid_info.  this is to fix problem
-!                           of allocating arrays when kend_loc = kbegin_loc-1, which happens for
-!                           processors not involved with sub2grid/grid2sub.
-!                           to fix this, use kend_alloc = max(kend_loc,kbegin_loc) for allocation.
-!   2011-07-26  todling  - generalize single/double prec and rank interfaces
-!   2011-08-29  todling  - add rank11 for sub2grid and grid2sub interfaces (nned for hybrid stuff)
-!   2012-02-08  parrish  - add changes for regional dual resolution hybrid ensemble application.
-!   2012-06-06  parrish  - add general_gather2grid and general_scatter2sub.  These are to be used with
-!                           single 2-d fields when switching between subdomains spread across all processors
-!                           and full 2-d field on one processor (defined as additional user argument).
-!                           The usual single-double prec and rank interfaces are provided.
-!   2012-06-06  parrish  - add additional variables to type sub2grid_info.
-!                             nlevs_loc: number of active local full 2d fields 
-!                             nlevs_alloc:  number of allocated 2d fields.
-!                             lnames:    optional level index for each variable (assigned as user desires)
-!                             names:     optional names for each variable (assigned as desired)
-!   2012-06-25  parrish  - add subroutine general_sub2grid_destroy_info.
-!   2013-08-03  todling  - protect write-out with verbose (set to false)
-!   2013-10-25  todling  - nullify work pointers
-!   2014-12-03  derber   - optimization changes
-!
-! subroutines included:
-!   sub general_sub2grid_r_single  - convert from subdomains to grid for real single precision (4 byte)
-!   sub general_grid2sub_r_single  - convert from grid to subdomains for real single precision (4 byte)
-
-! Variable Definitions:
-!   def sub2grid_info              - contains all information needed for general_sub2grid and general_grid2sub
-!
-!
-! attributes:
-!   language: f90
-!   machine:  ibm RS/6000 SP
-!
+! abstract: Generalized sub2grid and grid2sub routines with persistent
+!           MPI_Alloc_mem + OpenMP NUMA first-touch workspaces, Two-Regime
+!           Zero-LUT OpenMP pack/unpack, automatic node-interleaved slab
+!           load-balancing (SlabSpread), hardware-agnostic MPI/OpenMP
+!           placement auditing, and optional zero-copy persistent P2P/RMA/MPI-4
+!           communication backends.
 !$$$ end documentation block
 
+   use, intrinsic :: iso_c_binding
+   use omp_lib, only: omp_get_max_threads
    use m_kinds, only: r_double,i_kind,i_long,r_single,r_kind
 
    implicit none
@@ -81,9 +30,84 @@ module general_sub2grid_mod
    public :: general_sube2suba
    public :: general_sube2suba_ad
    public :: general_suba2sube
+   public :: general_sub2grid_init_comm
+   public :: general_sub2grid_free_comm
+   public :: general_sub2grid_audit_placement
+   public :: general_sub2grid_has_mpi4
+   public :: gsi_persist_alloc_bytes
+   public :: gsi_persist_free_bytes
 ! set passed variables to public
    public :: sub2grid_info
    public :: general_deter_subdomain_withLayout ! TEMPORARY _RT
+
+   integer(i_kind), parameter, public :: GSI_COMM_AUTO           = -1
+   integer(i_kind), parameter, public :: GSI_COMM_ALLTOALLV      = 1
+   integer(i_kind), parameter, public :: GSI_COMM_PERSIST_P2P    = 3
+   integer(i_kind), parameter, public :: GSI_COMM_RMA_FENCE      = 4
+   integer(i_kind), parameter, public :: GSI_COMM_RMA_HIER       = 5
+   integer(i_kind), parameter, public :: GSI_COMM_RMA_LOCK       = 6
+   integer(i_kind), parameter, public :: GSI_COMM_MPI4_PERSIST   = 7
+
+   ! --- ISO_C_BINDING Interfaces to gsi_persist_comm.c ---
+   interface
+      function gsi_persist_has_mpi4_f() result(flag) bind(C, name="gsi_persist_has_mpi4_f")
+         import :: c_int
+         integer(c_int) :: flag
+      end function gsi_persist_has_mpi4_f
+
+      function gsi_env_slab_spread_f() result(flag) bind(C, name="gsi_env_slab_spread_f")
+         import :: c_int
+         integer(c_int) :: flag
+      end function gsi_env_slab_spread_f
+
+      function gsi_env_comm_mode_f() result(mode) bind(C, name="gsi_env_comm_mode_f")
+         import :: c_int
+         integer(c_int) :: mode
+      end function gsi_env_comm_mode_f
+
+      function gsi_persist_alloc_bytes(nbytes) result(ptr) bind(C, name="gsi_persist_alloc_bytes")
+         import :: c_size_t, c_ptr
+         integer(c_size_t), value :: nbytes
+         type(c_ptr) :: ptr
+      end function gsi_persist_alloc_bytes
+
+      subroutine gsi_persist_free_bytes(ptr) bind(C, name="gsi_persist_free_bytes")
+         import :: c_ptr
+         type(c_ptr), value :: ptr
+      end subroutine gsi_persist_free_bytes
+
+      function gsi_persist_init_f(f_comm, mode, p2p_throttle, elem_bytes, &
+                                  sendbuf, sendcounts, sdispls, &
+                                  recvbuf, recvcounts, rdispls, handle_out) &
+                                  result(ierr) bind(C, name="gsi_persist_init_f")
+         import :: c_int, c_ptr
+         integer(c_int), value :: f_comm, mode, p2p_throttle, elem_bytes
+         type(c_ptr), value    :: sendbuf, recvbuf
+         integer(c_int), intent(in) :: sendcounts(*), sdispls(*)
+         integer(c_int), intent(in) :: recvcounts(*), rdispls(*)
+         type(c_ptr), intent(out)   :: handle_out
+         integer(c_int) :: ierr
+      end function gsi_persist_init_f
+
+      function gsi_persist_exec_f(handle_ptr) result(ierr) bind(C, name="gsi_persist_exec_f")
+         import :: c_int, c_ptr
+         type(c_ptr), value :: handle_ptr
+         integer(c_int) :: ierr
+      end function gsi_persist_exec_f
+
+      subroutine gsi_persist_free_f(handle_ptr) bind(C, name="gsi_persist_free_f")
+         import :: c_ptr
+         type(c_ptr), intent(inout) :: handle_ptr
+      end subroutine gsi_persist_free_f
+
+      subroutine gsi_audit_placement_f(f_comm, auto_fix_threads, verbose, &
+                                       local_ppn_out, pinning_ok_out, rec_mode_out) &
+                                       bind(C, name="gsi_audit_placement_f")
+         import :: c_int
+         integer(c_int), value       :: f_comm, auto_fix_threads, verbose
+         integer(c_int), intent(out) :: local_ppn_out, pinning_ok_out, rec_mode_out
+      end subroutine gsi_audit_placement_f
+   end interface
 
    interface general_sub2grid
      module procedure general_sub2grid_r_single_rank11
@@ -142,8 +166,38 @@ module general_sub2grid_mod
       module procedure general_sube2suba_r_double_rank4_ad
    end interface
 
-   type sub2grid_info
+   ! Pointer-wrapped mutable workspace state so `type(sub2grid_info), intent(in) :: s`
+   ! remains 100% compatible with all existing GSI callers (`general_sube2suba`, etc.)
+   type s2g_ws_t
+      integer :: mpi_type_r4 = 0
+      integer :: mpi_type_r8 = 0
 
+      type(c_ptr) :: c_sub_vars0_r4 = c_null_ptr
+      type(c_ptr) :: c_sub_vars0_r8 = c_null_ptr
+      type(c_ptr) :: c_work_r4      = c_null_ptr
+      type(c_ptr) :: c_work_r8      = c_null_ptr
+      type(c_ptr) :: c_g2s_recv_r4  = c_null_ptr
+      type(c_ptr) :: c_g2s_recv_r8  = c_null_ptr
+
+      type(c_ptr) :: bound_g2s_dst_r4 = c_null_ptr
+      type(c_ptr) :: bound_g2s_dst_r8 = c_null_ptr
+
+      real(r_single), pointer, contiguous :: sub_vars0_r4(:,:,:,:) => null()
+      real(r_double), pointer, contiguous :: sub_vars0_r8(:,:,:,:) => null()
+      real(r_single), pointer, contiguous :: work_r4(:,:)          => null()
+      real(r_double), pointer, contiguous :: work_r8(:,:)          => null()
+      real(r_single), pointer, contiguous :: g2s_recv_r4(:,:,:,:)  => null()
+      real(r_double), pointer, contiguous :: g2s_recv_r8(:,:,:,:)  => null()
+
+      integer(i_kind) :: comm_mode    = GSI_COMM_ALLTOALLV
+      integer(i_kind) :: p2p_throttle = 16
+      type(c_ptr)     :: req_s2g_r8   = c_null_ptr
+      type(c_ptr)     :: req_g2s_r8   = c_null_ptr
+      type(c_ptr)     :: req_s2g_r4   = c_null_ptr
+      type(c_ptr)     :: req_g2s_r4   = c_null_ptr
+   end type s2g_ws_t
+
+   type sub2grid_info
       integer(i_kind):: inner_vars=0    ! number of inner-most loop variables
       integer(i_kind):: lat1=0          ! no. of lats on subdomain (no buffer)
       integer(i_kind):: lon1=0          ! no. of lons on subdomain (no buffer)
@@ -159,136 +213,440 @@ module general_sub2grid_mod
       integer(i_kind):: itotsub=0       ! number of horizontal points of all subdomains combined
       integer(i_kind):: kbegin_loc=0    ! starting slab index for local processor
       integer(i_kind):: kend_loc=0      ! ending slab index for local processor
-      integer(i_kind):: kend_alloc=0    ! kend_loc can = kbegin_loc - 1, for a processor not involved.
-                                        !  this causes problems with array allocation:
-                                        !  to correct this, use kend_alloc=max(kend_loc,kbegin_loc)
+      integer(i_kind):: kend_alloc=0    ! max(kend_loc,kbegin_loc)
       integer(i_kind):: nlevs_loc=0     ! number of active local levels ( = kend_loc-kbegin_loc+1)
-      integer(i_kind):: nlevs_alloc=0   ! number of allocatec local levels ( = kend_alloc-kbegin_loc+1)
+      integer(i_kind):: nlevs_alloc=0   ! number of allocated local levels ( = kend_alloc-kbegin_loc+1)
       integer(i_kind):: npe=0           ! total number of processors
       integer(i_kind):: mype=-1         ! local processor
       integer(i_kind):: nskip=0         ! # of processors skipped between full horizontal fields in grid mode.
       logical:: periodic=.false.        ! logical flag for periodic e/w domains
-      logical,pointer :: periodic_s(:) => null()    ! logical flag for periodic e/w subdomain (all tasks)
-      logical,pointer :: vector(:)     => null()    ! logical flag, true for vector variables
-      integer(i_kind),pointer :: ilat1(:)       => null()    !  no. of lats for each subdomain (no buffer)
-      integer(i_kind),pointer :: jlon1(:)       => null()    !  no. of lons for each subdomain (no buffer)
-      integer(i_kind),pointer :: istart(:)      => null()    !  start lat of the whole array on each pe
-      integer(i_kind),pointer :: jstart(:)      => null()    !  start lon of the whole array on each pe
-      integer(i_kind),pointer :: recvcounts(:)  => null()    !  for mpi_alltoallv (sub2grid)
-      integer(i_kind),pointer ::  displs_g(:)   => null()    !  for mpi_alltoallv (sub2grid)
-      integer(i_kind),pointer :: rdispls(:)     => null()    !  for mpi_alltoallv (sub2grid)
-      integer(i_kind),pointer :: sendcounts(:)  => null()    !  for mpi_alltoallv (sub2grid)
-      integer(i_kind),pointer :: sdispls(:)     => null()    !  for mpi_alltoallv (sub2grid)
-      integer(i_kind),pointer :: ijn(:)         => null()    !  for mpi_alltoallv (sub2grid)
-      integer(i_kind),pointer :: ltosj(:)       => null()    !  lat index for reordering slab
-      integer(i_kind),pointer :: ltosi(:)       => null()    !  lon index for reordering slab
-      integer(i_kind),pointer :: recvcounts_s(:)=> null()    !  for mpi_alltoallv (sub2grid)
-      integer(i_kind),pointer ::     irc_s(:)   => null()    !  for mpi_alltoallv (sub2grid)
-      integer(i_kind),pointer ::     ird_s(:)   => null()    !  for mpi_alltoallv (sub2grid)
-      integer(i_kind),pointer ::     isc_g(:)   => null()    !  for mpi_alltoallv (sub2grid)
-      integer(i_kind),pointer ::     isd_g(:)   => null()    !  for mpi_alltoallv (sub2grid)
-      integer(i_kind),pointer ::  displs_s(:)   => null()    !  for mpi_alltoallv (sub2grid)
-      integer(i_kind),pointer :: rdispls_s(:)   => null()    !  for mpi_alltoallv (sub2grid)
-      integer(i_kind),pointer :: sendcounts_s(:)=> null()    !  for mpi_alltoallv (sub2grid)
-      integer(i_kind),pointer :: sdispls_s(:)   => null()    !  for mpi_alltoallv (sub2grid)
-      integer(i_kind),pointer :: ijn_s(:)       => null()    !  for mpi_alltoallv (sub2grid)
-      integer(i_kind),pointer :: ltosj_s(:)     => null()    !  lat index for reordering slab
-      integer(i_kind),pointer :: ltosi_s(:)     => null()    !  lon index for reordering slab
-      integer(i_kind),pointer :: kbegin(:)      => null()    !  starting slab index for each processor
-      integer(i_kind),pointer :: kend(:)        => null()    !  ending slab index for each processor
-      integer(i_kind),pointer :: lnames(:,:)    => null()    !  optional level index for each variable
-      character(64),pointer   :: names(:,:)     => null()    !  optional variable names
+      logical,pointer :: periodic_s(:) => null()
+      logical,pointer :: vector(:)     => null()
+      integer(i_kind),pointer :: ilat1(:)       => null()
+      integer(i_kind),pointer :: jlon1(:)       => null()
+      integer(i_kind),pointer :: istart(:)      => null()
+      integer(i_kind),pointer :: jstart(:)      => null()
+      integer(i_kind),pointer :: recvcounts(:)  => null()
+      integer(i_kind),pointer :: displs_g(:)    => null()
+      integer(i_kind),pointer :: rdispls(:)     => null()
+      integer(i_kind),pointer :: sendcounts(:)  => null()
+      integer(i_kind),pointer :: sdispls(:)     => null()
+      integer(i_kind),pointer :: ijn(:)         => null()
+      integer(i_kind),pointer :: ltosj(:)       => null()
+      integer(i_kind),pointer :: ltosi(:)       => null()
+      integer(i_kind),pointer :: recvcounts_s(:)=> null()
+      integer(i_kind),pointer :: irc_s(:)       => null()
+      integer(i_kind),pointer :: ird_s(:)       => null()
+      integer(i_kind),pointer :: isc_g(:)       => null()
+      integer(i_kind),pointer :: isd_g(:)       => null()
+      integer(i_kind),pointer :: displs_s(:)    => null()
+      integer(i_kind),pointer :: rdispls_s(:)   => null()
+      integer(i_kind),pointer :: sendcounts_s(:)=> null()
+      integer(i_kind),pointer :: sdispls_s(:)   => null()
+      integer(i_kind),pointer :: ijn_s(:)       => null()
+      integer(i_kind),pointer :: ltosj_s(:)     => null()
+      integer(i_kind),pointer :: ltosi_s(:)     => null()
+      integer(i_kind),pointer :: kbegin(:)      => null()
+      integer(i_kind),pointer :: kend(:)        => null()
+      integer(i_kind),pointer :: lnames(:,:)    => null()
+      character(64),pointer   :: names(:,:)     => null()
       logical:: lallocated = .false.
 
+      ! Compact O(NPE) peer workspace offsets + pointer-backed pinned workspace state
+      integer(i_long), pointer :: peer_work_off_g(:) => null()
+      integer(i_long), pointer :: peer_work_off_s(:) => null()
+      type(s2g_ws_t),  pointer :: ws                 => null()
    end type sub2grid_info
 
+   ! Module-cached node-interleaved rank map & placement audit state
+   integer(i_kind), allocatable, save :: cached_spread_map_(:)
+   integer(i_kind), save :: cached_spread_npe_  = -1
+   integer(i_kind), save :: cached_spread_comm_ = -1
 
-!  other declarations  ...
+   logical, save         :: placement_checked_  = .false.
+   logical, save         :: placement_healthy_  = .true.
+   logical, save         :: layout_tip_printed_ = .false.
+   integer(i_kind), save :: node_local_ppn_     = 1
+   integer(i_kind), save :: recommended_mode_   = GSI_COMM_ALLTOALLV
 
    contains
 
-   subroutine general_sub2grid_create_info(s,inner_vars,nlat,nlon,nsig,num_fields,regional, &
-                                           vector,names,lnames,nskip,s_ref,verbose)
-!$$$  subprogram documentation block
-!                .      .    .                                       .
-! subprogram:    general_sub2grid_create_info populate info variable s
-!   prgmmr: parrish          org: np22                date: 2010-02-12
-!
-! abstract: given dimensions of horizontal domain and various other 
-!              information, obtain all required constants to allow
-!              use of general_sub2grid_ and general_grid2sub_ and store them
-!              in structure variable s.
-!
-! program history log:
-!   2010-02-11  parrish, initial documentation
-!   2010-03-02  parrish - add regional flag to input.  if regional=.true., 
-!                           then periodic, periodic_s=.false. always.  this corrects a bug
-!                           in existing code.  (never a problem, except when npe=1).
-!   2011-04-07  todling - call general_deter_subdomain
-!   2012-06-06  parrish - add optional arrays names, lnames (see description below)
-!   2012-08-14  parrish - add optional parameter nskip to replicate Jim Taft's hardwired optimization changes
-!                          to specific mpi_all2allv calls.
-!   2012-10-29  parrish - add optional type(sub2grid_info) variable s_ref, which contains sub2grid 
-!                            information for same horizontal grid layout as will be in new
-!                            type(sub2grid_info) variable s, which is the output of this subroutine.
-!
-!   input argument list:
-!     s          - structure variable, waiting for all necessary information for
-!                    use with general_sub2grid and general_grid2sub.
-!     inner_vars - inner index, reserved for eventually putting all ensemble members 
-!                    on 1st (most rapidly varying) array index.
-!     nlat       - number of horizontal grid points in "latitude" direction
-!     nlon       - number of horizontal grid points in "longitude"
-!     nsig       - number of vertical levels for 1 3d variable.
-!     num_fields - total number of 2d fields to be processed.
-!     regional   - if true, then no periodicity in "longitude" direction
-!     vector     - optional logical array of length num_fields, set to true for
-!                    each field which will be a vector component.
-!                  if not present, s%vector = .false.
-!     names      - optional character array containing variable name for each of the num_fields 2d arrays.
-!     lnames     - optional integer array containing level index for each of the num_fields 2d arrays.
-!     nskip      - optional variable, gives number of processes to skip between horizontal 2d fields.
-!                   Jim Taft has demonstrated large improvement in performance on zeus when threading
-!                   is available.
-!     s_ref      - optional type(sub2grid_info) variable with same horizontal dimensions/grid layout.
-!                   This is used to save memory space by pointing large arrays in s to those in s_ref
-!                   with the same values.
-!
-!   output argument list:
-!     s          - structure variable, contains all necessary information for
-!                    moving this set of subdomain variables sub_vars to
-!                    the corresponding set of full horizontal grid variables.
-!
-! attributes:
-!   language: f90
-!   machine:  ibm RS/6000 SP
-!
-!$$$
-      use m_kinds, only: r_single
+   logical function general_sub2grid_has_mpi4()
+      implicit none
+      general_sub2grid_has_mpi4 = (gsi_persist_has_mpi4_f() /= 0_c_int)
+   end function general_sub2grid_has_mpi4
+
+   subroutine general_sub2grid_audit_placement(auto_fix, verbose, local_ppn, pinning_ok, rec_mode)
       use m_mpimod, only: gsi_mpi_comm_world
-      use m_mpimod, only: mype
+      implicit none
+      logical, intent(in), optional          :: auto_fix, verbose
+      integer(i_kind), intent(out), optional :: local_ppn, rec_mode
+      logical, intent(out), optional         :: pinning_ok
+
+      integer(c_int) :: c_fix, c_verb, c_ppn, c_ok, c_rec
+
+      if (.not. placement_checked_) then
+         c_fix  = 1_c_int
+         c_verb = 1_c_int
+         if (present(auto_fix)) c_fix  = merge(1_c_int, 0_c_int, auto_fix)
+         if (present(verbose))  c_verb = merge(1_c_int, 0_c_int, verbose)
+
+         call gsi_audit_placement_f(int(gsi_mpi_comm_world, c_int), c_fix, c_verb, &
+                                    c_ppn, c_ok, c_rec)
+         node_local_ppn_    = int(c_ppn, i_kind)
+         placement_healthy_ = (c_ok /= 0_c_int)
+         recommended_mode_  = int(c_rec, i_kind)
+         placement_checked_ = .true.
+      end if
+
+      if (present(local_ppn))  local_ppn  = node_local_ppn_
+      if (present(pinning_ok)) pinning_ok = placement_healthy_
+      if (present(rec_mode))   rec_mode   = recommended_mode_
+   end subroutine general_sub2grid_audit_placement
+
+   subroutine ensure_spread_map_(comm, npe, mype_loc)
+      use mpi, only: MPI_COMM_TYPE_SHARED, MPI_INFO_NULL, MPI_INTEGER
+      implicit none
+      integer, intent(in)         :: comm
+      integer(i_kind), intent(in) :: npe, mype_loc
+      integer :: node_comm, spread_comm, local_rank, ierr
+
+      if (allocated(cached_spread_map_) .and. cached_spread_npe_ == npe .and. &
+          cached_spread_comm_ == int(comm, i_kind)) return
+
+      if (allocated(cached_spread_map_)) deallocate(cached_spread_map_)
+      allocate(cached_spread_map_(0:npe-1))
+
+      if (npe <= 1) then
+         cached_spread_map_(0) = 0
+      else
+         call MPI_Comm_split_type(comm, MPI_COMM_TYPE_SHARED, int(mype_loc), &
+                                  MPI_INFO_NULL, node_comm, ierr)
+         call MPI_Comm_rank(node_comm, local_rank, ierr)
+         call MPI_Comm_free(node_comm, ierr)
+
+         call MPI_Comm_split(comm, 0, local_rank, spread_comm, ierr)
+         call MPI_Allgather(int(mype_loc), 1, MPI_INTEGER, cached_spread_map_, &
+                            1, MPI_INTEGER, spread_comm, ierr)
+         call MPI_Comm_free(spread_comm, ierr)
+      end if
+
+      cached_spread_npe_  = npe
+      cached_spread_comm_ = int(comm, i_kind)
+   end subroutine ensure_spread_map_
+
+   subroutine general_sub2grid_free_comm(s)
+      implicit none
+      type(sub2grid_info), intent(in) :: s
+
+      if (.not. associated(s%ws)) return
+      if (c_associated(s%ws%req_g2s_r8)) call gsi_persist_free_f(s%ws%req_g2s_r8)
+      if (c_associated(s%ws%req_s2g_r8)) call gsi_persist_free_f(s%ws%req_s2g_r8)
+      if (c_associated(s%ws%req_g2s_r4)) call gsi_persist_free_f(s%ws%req_g2s_r4)
+      if (c_associated(s%ws%req_s2g_r4)) call gsi_persist_free_f(s%ws%req_s2g_r4)
+      s%ws%bound_g2s_dst_r8 = c_null_ptr
+      s%ws%bound_g2s_dst_r4 = c_null_ptr
+      s%ws%comm_mode        = GSI_COMM_ALLTOALLV
+   end subroutine general_sub2grid_free_comm
+
+   subroutine free_pinned_workspaces_(s)
+      implicit none
+      type(sub2grid_info), intent(in) :: s
+
+      if (.not. associated(s%ws)) return
+      call general_sub2grid_free_comm(s)
+
+      nullify(s%ws%sub_vars0_r4, s%ws%sub_vars0_r8)
+      nullify(s%ws%work_r4,      s%ws%work_r8)
+      nullify(s%ws%g2s_recv_r4,  s%ws%g2s_recv_r8)
+
+      if (c_associated(s%ws%c_sub_vars0_r4)) then
+         call gsi_persist_free_bytes(s%ws%c_sub_vars0_r4)
+         s%ws%c_sub_vars0_r4 = c_null_ptr
+      endif
+      if (c_associated(s%ws%c_sub_vars0_r8)) then
+         call gsi_persist_free_bytes(s%ws%c_sub_vars0_r8)
+         s%ws%c_sub_vars0_r8 = c_null_ptr
+      endif
+      if (c_associated(s%ws%c_work_r4)) then
+         call gsi_persist_free_bytes(s%ws%c_work_r4)
+         s%ws%c_work_r4 = c_null_ptr
+      endif
+      if (c_associated(s%ws%c_work_r8)) then
+         call gsi_persist_free_bytes(s%ws%c_work_r8)
+         s%ws%c_work_r8 = c_null_ptr
+      endif
+      if (c_associated(s%ws%c_g2s_recv_r4)) then
+         call gsi_persist_free_bytes(s%ws%c_g2s_recv_r4)
+         s%ws%c_g2s_recv_r4 = c_null_ptr
+      endif
+      if (c_associated(s%ws%c_g2s_recv_r8)) then
+         call gsi_persist_free_bytes(s%ws%c_g2s_recv_r8)
+         s%ws%c_g2s_recv_r8 = c_null_ptr
+      endif
+   end subroutine free_pinned_workspaces_
+
+   subroutine ensure_pinned_r8_(s, need_g2s_fallback)
+      implicit none
+      type(sub2grid_info), intent(in) :: s
+      logical, intent(in), optional   :: need_g2s_fallback
+      integer(c_size_t) :: n_sub0, n_work, n_g2sr
+      integer(i_long)   :: idx_w, nw_cols
+      integer(i_kind)   :: k, n1, n2, n3, n4
+      logical :: alloc_g2s
+
+      if (.not. associated(s%ws)) return
+      alloc_g2s = .false.
+      if (present(need_g2s_fallback)) alloc_g2s = need_g2s_fallback
+
+      if (.not. c_associated(s%ws%c_sub_vars0_r8)) then
+         n1 = max(1, s%inner_vars)
+         n2 = max(1, s%lat1)
+         n3 = max(1, s%lon1)
+         n4 = max(1, s%num_fields)
+         nw_cols = int(max(1, s%itotsub), i_long) * int(max(1, s%nlevs_alloc), i_long)
+
+         n_sub0 = int(n1, c_size_t) * int(n2, c_size_t) * int(n3, c_size_t) * int(n4, c_size_t)
+         n_work = int(n1, c_size_t) * int(nw_cols, c_size_t)
+
+         s%ws%c_sub_vars0_r8 = gsi_persist_alloc_bytes(n_sub0 * 8_c_size_t)
+         s%ws%c_work_r8      = gsi_persist_alloc_bytes(n_work * 8_c_size_t)
+
+         call c_f_pointer(s%ws%c_sub_vars0_r8, s%ws%sub_vars0_r8, [n1, n2, n3, n4])
+         call c_f_pointer(s%ws%c_work_r8,      s%ws%work_r8,      [int(n1, i_long), nw_cols])
+
+         !$omp parallel do schedule(static) private(k)
+         do k = 1, n4
+            s%ws%sub_vars0_r8(:, :, :, k) = 0.0_r_double
+         end do
+
+         !$omp parallel do schedule(static) private(idx_w)
+         do idx_w = 1_i_long, nw_cols
+            s%ws%work_r8(:, idx_w) = 0.0_r_double
+         end do
+      endif
+
+      if (alloc_g2s .and. .not. c_associated(s%ws%c_g2s_recv_r8)) then
+         n1 = max(1, s%inner_vars)
+         n2 = max(1, s%lat2)
+         n3 = max(1, s%lon2)
+         n4 = max(1, s%num_fields)
+         n_g2sr = int(n1, c_size_t) * int(n2, c_size_t) * int(n3, c_size_t) * int(n4, c_size_t)
+
+         s%ws%c_g2s_recv_r8 = gsi_persist_alloc_bytes(n_g2sr * 8_c_size_t)
+         call c_f_pointer(s%ws%c_g2s_recv_r8, s%ws%g2s_recv_r8, [n1, n2, n3, n4])
+
+         !$omp parallel do schedule(static) private(k)
+         do k = 1, n4
+            s%ws%g2s_recv_r8(:, :, :, k) = 0.0_r_double
+         end do
+      endif
+   end subroutine ensure_pinned_r8_
+
+   subroutine ensure_pinned_r4_(s, need_g2s_fallback)
+      implicit none
+      type(sub2grid_info), intent(in) :: s
+      logical, intent(in), optional   :: need_g2s_fallback
+      integer(c_size_t) :: n_sub0, n_work, n_g2sr
+      integer(i_long)   :: idx_w, nw_cols
+      integer(i_kind)   :: k, n1, n2, n3, n4
+      logical :: alloc_g2s
+
+      if (.not. associated(s%ws)) return
+      alloc_g2s = .false.
+      if (present(need_g2s_fallback)) alloc_g2s = need_g2s_fallback
+
+      if (.not. c_associated(s%ws%c_sub_vars0_r4)) then
+         n1 = max(1, s%inner_vars)
+         n2 = max(1, s%lat1)
+         n3 = max(1, s%lon1)
+         n4 = max(1, s%num_fields)
+         nw_cols = int(max(1, s%itotsub), i_long) * int(max(1, s%nlevs_alloc), i_long)
+
+         n_sub0 = int(n1, c_size_t) * int(n2, c_size_t) * int(n3, c_size_t) * int(n4, c_size_t)
+         n_work = int(n1, c_size_t) * int(nw_cols, c_size_t)
+
+         s%ws%c_sub_vars0_r4 = gsi_persist_alloc_bytes(n_sub0 * 4_c_size_t)
+         s%ws%c_work_r4      = gsi_persist_alloc_bytes(n_work * 4_c_size_t)
+
+         call c_f_pointer(s%ws%c_sub_vars0_r4, s%ws%sub_vars0_r4, [n1, n2, n3, n4])
+         call c_f_pointer(s%ws%c_work_r4,      s%ws%work_r4,      [int(n1, i_long), nw_cols])
+
+         !$omp parallel do schedule(static) private(k)
+         do k = 1, n4
+            s%ws%sub_vars0_r4(:, :, :, k) = 0.0_r_single
+         end do
+
+         !$omp parallel do schedule(static) private(idx_w)
+         do idx_w = 1_i_long, nw_cols
+            s%ws%work_r4(:, idx_w) = 0.0_r_single
+         end do
+      endif
+
+      if (alloc_g2s .and. .not. c_associated(s%ws%c_g2s_recv_r4)) then
+         n1 = max(1, s%inner_vars)
+         n2 = max(1, s%lat2)
+         n3 = max(1, s%lon2)
+         n4 = max(1, s%num_fields)
+         n_g2sr = int(n1, c_size_t) * int(n2, c_size_t) * int(n3, c_size_t) * int(n4, c_size_t)
+
+         s%ws%c_g2s_recv_r4 = gsi_persist_alloc_bytes(n_g2sr * 4_c_size_t)
+         call c_f_pointer(s%ws%c_g2s_recv_r4, s%ws%g2s_recv_r4, [n1, n2, n3, n4])
+
+         !$omp parallel do schedule(static) private(k)
+         do k = 1, n4
+            s%ws%g2s_recv_r4(:, :, :, k) = 0.0_r_single
+         end do
+      endif
+   end subroutine ensure_pinned_r4_
+
+   subroutine general_sub2grid_init_comm(s, mode, p2p_throttle, use_r8, use_r4, ext_g2s_r8, ext_g2s_r4)
+      use m_mpimod, only: gsi_mpi_comm_world
+      implicit none
+      type(sub2grid_info), intent(in) :: s
+      integer(i_kind), intent(in) :: mode
+      integer(i_kind), intent(in), optional :: p2p_throttle
+      logical, intent(in), optional :: use_r8, use_r4
+      real(r_double), target, contiguous, intent(inout), optional :: ext_g2s_r8(:,:,:,:)
+      real(r_single), target, contiguous, intent(inout), optional :: ext_g2s_r4(:,:,:,:)
+
+      integer(i_kind) :: req_mode, eff_mode, env_mode
+      integer(c_int)  :: c_comm, c_mode, c_throt, c_ebytes, rc
+      logical :: do_r8, do_r4
+      type(c_ptr) :: g2s_dst_ptr
+
+      if (.not. associated(s%ws)) return
+      call general_sub2grid_audit_placement()
+      call general_sub2grid_free_comm(s)
+
+      req_mode = mode
+      env_mode = int(gsi_env_comm_mode_f(), i_kind)
+      if (env_mode /= -99) req_mode = env_mode
+
+      if (req_mode == GSI_COMM_AUTO) then
+         if (recommended_mode_ == GSI_COMM_PERSIST_P2P .and. s%num_fields >= 3 * s%npe) then
+            eff_mode = GSI_COMM_PERSIST_P2P
+         else
+            eff_mode = GSI_COMM_ALLTOALLV
+         end if
+      else if (req_mode == GSI_COMM_MPI4_PERSIST .and. .not. general_sub2grid_has_mpi4()) then
+         eff_mode = GSI_COMM_ALLTOALLV
+      else
+         eff_mode = req_mode
+      end if
+
+      s%ws%comm_mode = eff_mode
+      if (present(p2p_throttle)) s%ws%p2p_throttle = p2p_throttle
+
+      do_r8 = .true.
+      do_r4 = .false.
+      if (present(use_r8)) do_r8 = use_r8
+      if (present(use_r4)) do_r4 = use_r4
+
+      if (eff_mode < GSI_COMM_PERSIST_P2P) then
+         if (do_r8) call ensure_pinned_r8_(s, need_g2s_fallback=.false.)
+         if (do_r4) call ensure_pinned_r4_(s, need_g2s_fallback=.false.)
+         return
+      endif
+
+      c_comm  = int(gsi_mpi_comm_world, c_int)
+      c_mode  = int(eff_mode, c_int)
+      c_throt = int(s%ws%p2p_throttle, c_int)
+
+      if (do_r8) then
+         if (present(ext_g2s_r8)) then
+            call ensure_pinned_r8_(s, need_g2s_fallback=.false.)
+            g2s_dst_ptr           = c_loc(ext_g2s_r8(1,1,1,1))
+            s%ws%bound_g2s_dst_r8 = g2s_dst_ptr
+         else
+            call ensure_pinned_r8_(s, need_g2s_fallback=.true.)
+            g2s_dst_ptr           = s%ws%c_g2s_recv_r8
+            s%ws%bound_g2s_dst_r8 = c_null_ptr
+         endif
+
+         c_ebytes = int(s%inner_vars * 8, c_int)
+         rc = gsi_persist_init_f(c_comm, c_mode, c_throt, c_ebytes, &
+                                 s%ws%c_sub_vars0_r8, s%recvcounts, s%rdispls, &
+                                 s%ws%c_work_r8,      s%sendcounts, s%sdispls, &
+                                 s%ws%req_s2g_r8)
+         rc = gsi_persist_init_f(c_comm, c_mode, c_throt, c_ebytes, &
+                                 s%ws%c_work_r8,      s%sendcounts_s, s%sdispls_s, &
+                                 g2s_dst_ptr,         s%recvcounts_s, s%rdispls_s, &
+                                 s%ws%req_g2s_r8)
+      endif
+
+      if (do_r4) then
+         if (present(ext_g2s_r4)) then
+            call ensure_pinned_r4_(s, need_g2s_fallback=.false.)
+            g2s_dst_ptr           = c_loc(ext_g2s_r4(1,1,1,1))
+            s%ws%bound_g2s_dst_r4 = g2s_dst_ptr
+         else
+            call ensure_pinned_r4_(s, need_g2s_fallback=.true.)
+            g2s_dst_ptr           = s%ws%c_g2s_recv_r4
+            s%ws%bound_g2s_dst_r4 = c_null_ptr
+         endif
+
+         c_ebytes = int(s%inner_vars * 4, c_int)
+         rc = gsi_persist_init_f(c_comm, c_mode, c_throt, c_ebytes, &
+                                 s%ws%c_sub_vars0_r4, s%recvcounts, s%rdispls, &
+                                 s%ws%c_work_r4,      s%sendcounts, s%sdispls, &
+                                 s%ws%req_s2g_r4)
+         rc = gsi_persist_init_f(c_comm, c_mode, c_throt, c_ebytes, &
+                                 s%ws%c_work_r4,      s%sendcounts_s, s%sdispls_s, &
+                                 g2s_dst_ptr,         s%recvcounts_s, s%rdispls_s, &
+                                 s%ws%req_g2s_r4)
+      endif
+   end subroutine general_sub2grid_init_comm
+
+   subroutine build_peer_offsets_(s)
+      implicit none
+      type(sub2grid_info), intent(inout) :: s
+      integer(i_kind) :: n
+
+      if (associated(s%peer_work_off_g)) deallocate(s%peer_work_off_g)
+      if (associated(s%peer_work_off_s)) deallocate(s%peer_work_off_s)
+      allocate(s%peer_work_off_g(s%npe), s%peer_work_off_s(s%npe))
+
+      s%peer_work_off_g(1) = 0_i_long
+      s%peer_work_off_s(1) = 0_i_long
+      do n = 2, s%npe
+         s%peer_work_off_g(n) = s%peer_work_off_g(n-1) + int(s%ijn(n-1), i_long)   * int(s%nlevs_loc, i_long)
+         s%peer_work_off_s(n) = s%peer_work_off_s(n-1) + int(s%ijn_s(n-1), i_long) * int(s%nlevs_loc, i_long)
+      end do
+   end subroutine build_peer_offsets_
+
+   subroutine general_sub2grid_create_info(s,inner_vars,nlat,nlon,nsig,num_fields,regional, &
+                                           vector,names,lnames,nskip,s_ref,verbose,enable_spread)
+      use m_kinds, only: r_single
+      use m_mpimod, only: gsi_mpi_comm_world, mpi_real4, mpi_real8, nxPE, nyPE
       implicit none
 
       type(sub2grid_info),     intent(inout) :: s
       integer(i_kind),         intent(in   ) :: inner_vars,nlat,nlon,nsig,num_fields
-      logical,                 intent(in   ) :: regional 
+      logical,                 intent(in   ) :: regional
       logical,optional,        intent(in   ) :: vector(num_fields)
       character(64),optional,  intent(in   ) :: names(inner_vars,num_fields)
       integer(i_kind),optional,intent(in   ) :: lnames(inner_vars,num_fields)
       integer(i_kind),optional,intent(in   ) :: nskip
       type(sub2grid_info),optional,intent(inout) :: s_ref
       logical,        optional,intent(in   ) :: verbose
+      logical,        optional,intent(in   ) :: enable_spread
 
-      integer(i_kind) i,ierror,j,k,num_loc_groups,nextra,mm1,n,ns,npe_used,iadd
-      integer(i_kind),allocatable:: idoit(:)
-      logical :: verbose_
+      integer(i_kind) i,ierror,j,k,num_loc_groups,nextra,mm1,n,ns,npe_used,iadd,r
+      integer(i_kind),allocatable :: idoit(:), orig_counts(:), spread_counts(:)
+      logical :: verbose_, do_spread
 
       verbose_=.false.
-      if(present(verbose)) then
-         verbose_=verbose
-      endif
+      if(present(verbose)) verbose_=verbose
+
+      do_spread = (gsi_env_slab_spread_f() /= 0_c_int)
+      if (present(enable_spread)) do_spread = enable_spread
+
       call mpi_comm_size(gsi_mpi_comm_world,s%npe,ierror)
       call mpi_comm_rank(gsi_mpi_comm_world,s%mype,ierror)
+
+      call general_sub2grid_audit_placement()
+
       s%inner_vars=inner_vars
       s%nlat=nlat
       s%nlon=nlon
@@ -325,16 +683,25 @@ module general_sub2grid_mod
          s%lnames=0
       end if
 
-!      first determine subdomains
+!     first determine subdomains
       call general_deter_subdomain(s%npe,s%mype,s%nlat,s%nlon,regional, &
             s%periodic,s%periodic_s,s%lon1,s%lon2,s%lat1,s%lat2,s%ilat1,s%istart,s%jlon1,s%jstart,&
             verbose_)
       s%latlon11=s%lat2*s%lon2
       s%latlon1n=s%latlon11*s%nsig
 
+      if (.not. layout_tip_printed_ .and. s%npe > 8 .and. nxPE > 0 .and. nyPE > 0) then
+         layout_tip_printed_ = .true.
+         if (s%mype == 0 .and. nxPE < nyPE .and. s%lat1 < 36) then
+            write(6,'(" [GSI Layout Tip] Wide/short subdomain (lat1=",I0," x lon1=",I0," at layout ",I0,"x",I0, &
+                     "). Swapping layout to ",I0,"x",I0," reduces halo volume & improves column-major locality.")') &
+                  s%lat1, s%lon1, nxPE, nyPE, nyPE, nxPE
+         end if
+      end if
+
       allocate(s%isc_g(s%npe),s%isd_g(s%npe),s%displs_g(s%npe),s%displs_s(s%npe))
       allocate(s%ird_s(s%npe),s%irc_s(s%npe))
- 
+
       s%ijn=s%ilat1*s%jlon1
       s%ijn_s=(s%ilat1+2)*(s%jlon1+2)
       mm1=s%mype+1
@@ -343,18 +710,17 @@ module general_sub2grid_mod
          s%isc_g(i)=s%ijn(mm1)
       end do
 
-!        obtain ltosi,ltosj
+!     obtain ltosi,ltosj
       if(present(s_ref)) then
          s%ltosi => s_ref%ltosi
          s%ltosj => s_ref%ltosj
       else
          allocate(s%ltosi(s%nlat*s%nlon),s%ltosj(s%nlat*s%nlon))
-         do i=1,s%nlat*s%nlon
-            s%ltosi(i)=0
-            s%ltosj(i)=0
-         end do
+         s%ltosi=0
+         s%ltosj=0
       end if
-!                       load arrays dealing with global grids
+
+!     load arrays dealing with global grids
       s%isd_g(1)=0
       s%displs_g(1)=0
       do n=1,s%npe
@@ -374,7 +740,7 @@ module general_sub2grid_mod
          end if
       end do
 
-! Load arrays dealing with subdomain grids
+!     Load arrays dealing with subdomain grids
       s%ird_s(1)=0
       s%displs_s(1)=0
       do n=1,s%npe
@@ -383,24 +749,20 @@ module general_sub2grid_mod
             s%displs_s(n)=s%displs_s(n-1)+s%ijn_s(n-1)
          end if
       end do
-! set total number of points from all subdomain grids
       s%itotsub=s%displs_s(s%npe)+s%ijn_s(s%npe)
 
-!        obtain ltosi_s,ltosj_s
+!     obtain ltosi_s,ltosj_s
       if(present(s_ref)) then
          s%ltosi_s => s_ref%ltosi_s
          s%ltosj_s => s_ref%ltosj_s
       else
          allocate(s%ltosi_s(s%itotsub),s%ltosj_s(s%itotsub))
-         do i=1,s%itotsub
-            s%ltosi_s(i)=0
-            s%ltosj_s(i)=0
-         end do
+         s%ltosi_s=0
+         s%ltosj_s=0
       end if
 
       if(.not.present(s_ref)) then
          if(regional)then
-
             do n=1,s%npe
                do j=1,s%jlon1(n)+2
                   ns=s%displs_s(n)+(j-1)*(s%ilat1(n)+2)
@@ -414,7 +776,7 @@ module general_sub2grid_mod
                      if(s%ltosj_s(ns)==nlon+1) s%ltosj_s(ns)=s%nlon
                   end do
                end do
-            end do  ! end do over npe
+            end do
          else
             do n=1,s%npe
                do j=1,s%jlon1(n)+2
@@ -429,11 +791,11 @@ module general_sub2grid_mod
                      if(s%ltosj_s(ns)==nlon+1) s%ltosj_s(ns)=1
                   end do
                end do
-            end do  ! end do over npe
+            end do
          endif
       endif
 
-!      next, determine vertical layout:
+!     next, determine vertical layout:
       allocate(idoit(0:s%npe-1))
       if(.not.present(nskip).and.s%num_fields<s%npe) then
          call get_iuse_pe(s%npe,s%num_fields,idoit,verbose_)
@@ -449,7 +811,7 @@ module general_sub2grid_mod
          end do
       end if
       allocate(s%kbegin(0:s%npe),s%kend(0:s%npe-1))
-      if (npe_used/= 0) then ! _RT bug fix?
+      if (npe_used/= 0) then
          num_loc_groups=s%num_fields/npe_used
       else
          num_loc_groups=0
@@ -466,6 +828,28 @@ module general_sub2grid_mod
       do k=0,s%npe-1
          s%kend(k)=s%kbegin(k+1)-1
       end do
+      deallocate(idoit)
+
+      ! Node-interleaved slab spreading when num_fields > npe has remainder slabs.
+      ! Deterministic across all descriptors with matching (npe, num_fields), preserving
+      ! 1-to-1 slab ownership between coupled dual-resolution descriptors (se, sa).
+      if (do_spread .and. .not. present(nskip) .and. s%num_fields > s%npe .and. nextra > 0) then
+         call ensure_spread_map_(gsi_mpi_comm_world, s%npe, s%mype)
+         allocate(orig_counts(0:s%npe-1), spread_counts(0:s%npe-1))
+         do r = 0, s%npe - 1
+            orig_counts(r) = max(0, s%kend(r) - s%kbegin(r) + 1)
+         end do
+         do r = 0, s%npe - 1
+            spread_counts(cached_spread_map_(r)) = orig_counts(r)
+         end do
+         s%kbegin(0) = 1
+         do r = 0, s%npe - 1
+            s%kend(r)     = s%kbegin(r) + spread_counts(r) - 1
+            s%kbegin(r+1) = s%kend(r) + 1
+         end do
+         deallocate(orig_counts, spread_counts)
+      end if
+
       if(s%mype == 0.and.verbose_) then
          do k=0,s%npe-1
             write(6,*)' in general_sub2grid_create_info, k,kbegin,kend,nlevs_loc,nlevs_alloc=', &
@@ -476,410 +860,246 @@ module general_sub2grid_mod
       s%kbegin_loc=s%kbegin(s%mype)
       s%kend_loc=s%kend(s%mype)
       s%kend_alloc=max(s%kend_loc,s%kbegin_loc)
-      s%nlevs_loc=s%kend_loc-s%kbegin_loc+1
-      s%nlevs_alloc=s%kend_alloc-s%kbegin_loc+1
+      s%nlevs_loc=max(0, s%kend_loc-s%kbegin_loc+1)
+      s%nlevs_alloc=max(1, s%kend_alloc-s%kbegin_loc+1)
 
-!         get alltoallv indices for sub2grid
+!     get alltoallv indices for sub2grid
       allocate(s%sendcounts(0:s%npe-1),s%sdispls(0:s%npe))
       allocate(s%recvcounts(0:s%npe-1),s%rdispls(0:s%npe))
       s%sdispls(0)=0
       do k=0,s%npe-1
-         s%sendcounts(k)=s%ijn(k+1)*(s%kend_loc-s%kbegin_loc+1)
+         s%sendcounts(k)=s%ijn(k+1)*s%nlevs_loc
          s%sdispls(k+1)=s%sdispls(k)+s%sendcounts(k)
       end do
       s%rdispls(0)=0
       do k=0,s%npe-1
-         s%recvcounts(k)=s%ijn(s%mype+1)*(s%kend(k)-s%kbegin(k)+1)
+         s%recvcounts(k)=s%ijn(s%mype+1)*max(0, s%kend(k)-s%kbegin(k)+1)
          s%rdispls(k+1)=s%rdispls(k)+s%recvcounts(k)
       end do
 
-!         get alltoallv indices for grid2sub
+!     get alltoallv indices for grid2sub
       allocate(s%sendcounts_s(0:s%npe-1),s%sdispls_s(0:s%npe))
       allocate(s%recvcounts_s(0:s%npe-1),s%rdispls_s(0:s%npe))
       s%sdispls_s(0)=0
       do k=0,s%npe-1
-         s%sendcounts_s(k)=s%ijn_s(k+1)*(s%kend_loc-s%kbegin_loc+1)
+         s%sendcounts_s(k)=s%ijn_s(k+1)*s%nlevs_loc
          s%sdispls_s(k+1)=s%sdispls_s(k)+s%sendcounts_s(k)
       end do
       s%rdispls_s(0)=0
       do k=0,s%npe-1
-         s%recvcounts_s(k)=s%ijn_s(s%mype+1)*(s%kend(k)-s%kbegin(k)+1)
+         s%recvcounts_s(k)=s%ijn_s(s%mype+1)*max(0, s%kend(k)-s%kbegin(k)+1)
          s%rdispls_s(k+1)=s%rdispls_s(k)+s%recvcounts_s(k)
       end do
 
-      s%lallocated=.true.
+      call build_peer_offsets_(s)
 
+      allocate(s%ws)
+      call mpi_type_contiguous(s%inner_vars, mpi_real4, s%ws%mpi_type_r4, ierror)
+      call mpi_type_commit(s%ws%mpi_type_r4, ierror)
+      call mpi_type_contiguous(s%inner_vars, mpi_real8, s%ws%mpi_type_r8, ierror)
+      call mpi_type_commit(s%ws%mpi_type_r8, ierror)
+
+      s%lallocated=.true.
    end subroutine general_sub2grid_create_info
 
-subroutine get_iuse_pe(npe,nz,iuse_pe,verbose)
-
-  use constants, only: one,zero
-  use m_mpimod, only: mype
-  implicit none
-
-  integer(i_kind),intent(in) ::npe,nz
-  integer(i_kind),intent(out)::iuse_pe(0:npe-1)
-  logical,        intent(in) :: verbose
-
-  integer(i_kind) i,icount,nskip,ipoint
-  real(r_kind) :: point,skip2
-
-
-     iuse_pe=1
-     if(npe <= nz) then
-        write(6,*)' nz,npe=',nz,npe,' ---- no iskip found, all processors used'
-     else                    
-        nskip=npe-nz
-        if(nskip > 0)then
-          skip2=float(npe)/float(nskip)
-          point=zero
-          do i=1,nskip
-            ipoint=min(max(0,nint(point)),npe) 
-            iuse_pe(ipoint)=0
-            point=point+skip2
-          end do
-        end if
-        icount=0
-        do i=0,npe-1
-           if(iuse_pe(i) > 0)icount = icount+1
-        end do
-        if(icount /= nz) then
-           write(6,*)' get_pe2 - inconsistent icount,nz ',nz,icount,'program stops',npe,skip2
-           call stop2(999)
-        end if
-        if(mype == 0 .and. verbose)write(6,*) ' in get_pe2 ',nz,icount,npe,skip2
-   
-     end if
-     return
-     
-end subroutine get_iuse_pe
-
-   subroutine general_sub2grid_destroy_info(s,s_ref)
-!$$$  subprogram documentation block
-!                .      .    .                                       .
-! subprogram:    general_sub2grid_destroy_info deallocate variable s
-!   prgmmr: parrish          org: np22                date: 2010-02-12
-!
-! abstract: deallocate all components of type(sub2grid_info)  variable s.
-!
-! program history log:
-!   2012-06-18  parrish, initial documentation
-!   input argument list:
-!     s          - structure variable, contains all necessary information for
-!                    moving this set of subdomain variables sub_vars to
-!                    the corresponding set of full horizontal grid variables.
-!
-!   output argument list:
-!     s          - returned with all allocatable pointers pointed to NULL and structure
-!                    variable s%lallocated set to .false.
-!
-! attributes:
-!   language: f90
-!   machine:  ibm RS/6000 SP
-!
-!$$$
+   subroutine get_iuse_pe(npe,nz,iuse_pe,verbose)
+      use constants, only: zero
+      use m_mpimod, only: mype
       implicit none
 
-      type(sub2grid_info),     intent(inout) :: s
+      integer(i_kind),intent(in) ::npe,nz
+      integer(i_kind),intent(out)::iuse_pe(0:npe-1)
+      logical,        intent(in) :: verbose
+
+      integer(i_kind) i,icount,nskip,ipoint
+      real(r_kind) :: point,skip2
+
+      iuse_pe=1
+      if(npe <= nz) then
+         if(mype == 0 .and. verbose) &
+            write(6,*)' nz,npe=',nz,npe,' ---- no iskip found, all processors used'
+      else
+         nskip=npe-nz
+         if(nskip > 0)then
+            skip2=float(npe)/float(nskip)
+            point=zero
+            do i=1,nskip
+               ipoint=min(max(0,nint(point)),npe-1)
+               iuse_pe(ipoint)=0
+               point=point+skip2
+            end do
+         end if
+         icount=0
+         do i=0,npe-1
+            if(iuse_pe(i) > 0)icount = icount+1
+         end do
+         if(icount /= nz) then
+            write(6,*)' get_pe2 - inconsistent icount,nz ',nz,icount,'program stops',npe,skip2
+            call stop2(999)
+         end if
+         if(mype == 0 .and. verbose)write(6,*) ' in get_pe2 ',nz,icount,npe,skip2
+      end if
+   end subroutine get_iuse_pe
+
+   subroutine general_sub2grid_destroy_info(s,s_ref)
+      implicit none
+
+      type(sub2grid_info),         intent(inout) :: s
       type(sub2grid_info),optional,intent(inout) :: s_ref
+      integer :: ierr
 
       if(s%lallocated) then
+         if (associated(s%ws)) then
+            call free_pinned_workspaces_(s)
+            if (s%ws%mpi_type_r4 /= 0) then
+               call mpi_type_free(s%ws%mpi_type_r4, ierr)
+               s%ws%mpi_type_r4 = 0
+            endif
+            if (s%ws%mpi_type_r8 /= 0) then
+               call mpi_type_free(s%ws%mpi_type_r8, ierr)
+               s%ws%mpi_type_r8 = 0
+            endif
+            deallocate(s%ws)
+            nullify(s%ws)
+         endif
+
+         if (associated(s%peer_work_off_g)) deallocate(s%peer_work_off_g)
+         if (associated(s%peer_work_off_s)) deallocate(s%peer_work_off_s)
+
          deallocate(s%periodic_s,s%vector,s%ilat1,s%jlon1,s%istart,s%jstart,s%recvcounts,s%displs_g)
          deallocate(s%rdispls,s%sendcounts,s%sdispls,s%ijn,s%recvcounts_s)
          deallocate(s%irc_s,s%ird_s,s%isc_g,s%isd_g,s%displs_s,s%rdispls_s,s%sendcounts_s,s%sdispls_s)
          deallocate(s%ijn_s,s%kbegin,s%kend,s%lnames,s%names)
          if(present(s_ref)) then
-!           s_ref%ltosj   => NULL()
-!           s_ref%ltosi   => NULL()
-!           s_ref%ltosj_s => NULL()
-!           s_ref%ltosi_s => NULL()
+            s%ltosj   => NULL()
+            s%ltosi   => NULL()
+            s%ltosj_s => NULL()
+            s%ltosi_s => NULL()
             if(associated(s_ref%ltosj_s)) deallocate(s_ref%ltosj_s)
             if(associated(s_ref%ltosi_s)) deallocate(s_ref%ltosi_s)
-            if(associated(s_ref%ltosj)) deallocate(s_ref%ltosj)
-            if(associated(s_ref%ltosi)) deallocate(s_ref%ltosi)
+            if(associated(s_ref%ltosj))   deallocate(s_ref%ltosj)
+            if(associated(s_ref%ltosi))   deallocate(s_ref%ltosi)
          else
             if(associated(s%ltosj_s)) deallocate(s%ltosj_s)
             if(associated(s%ltosi_s)) deallocate(s%ltosi_s)
-            if(associated(s%ltosj)) deallocate(s%ltosj)
-            if(associated(s%ltosi)) deallocate(s%ltosi)
+            if(associated(s%ltosj))   deallocate(s%ltosj)
+            if(associated(s%ltosi))   deallocate(s%ltosi)
          end if
          s%lallocated=.false.
       end if
-
    end subroutine general_sub2grid_destroy_info
 
    subroutine general_deter_subdomain(npe,mype,nlat,nlon,regional, &
                     periodic,periodic_s,lon1,lon2,lat1,lat2,ilat1,istart,jlon1,jstart,&
                     verbose)
-!$$$  subprogram documentation block
-!                .      .    .                                       .
-! subprogram:    deter_subdomain          perform domain decomposition
-!   prgmmr: da silva       org: np20                date: 2006-06-28
-!
-! abstract: The nxPE and nyPE defines the layout, that is, nxPE is the number of
-!           processors used to decompose the longitudinal dimensional, while nyPE 
-!           the number of processors used to decompose the latitudinal dimension.
-!           By construction, nPE = nxPE * nyPE. If a layout is not specified in
-!           the namelist, it defaults to nxPE=nyPE=-1 and we revert back to
-!           NCEP's original decomposition.
-!
-! program history log:
-!   2006-06-28  da Silva - added option to perform an ESMF-like
-!                          domain decomposition based on a layout.
-!                          If no layout is defined in mpimod then
-!                          it reverts back to NCEP's original algorithm.
-!   2011-04-07 todling   - embed in this package; update argument list
-!
-!   input argument list:
-!     mype      - mpi task number
-!
-!   output argument list:
-!
-! attributes:
-!   language: f90
-!   machine:  ibm RS/6000 SP
-!
-!$$$
-  use m_kinds, only: i_kind
-  use m_mpimod, only: nxPE, nyPE
-  use mpeu_util, only: die
-  implicit none
+      use m_kinds, only: i_kind
+      use m_mpimod, only: nxPE, nyPE
+      use mpeu_util, only: die
+      implicit none
 
-! Declare passed variables
-  integer(i_kind),intent(in   ) :: npe,mype,nlat,nlon
-  logical        ,intent(in   ) :: regional
-  logical        ,intent(  out) :: periodic,periodic_s(npe)
-  integer(i_kind),intent(  out) :: lon1,lon2,lat1,lat2
-  integer(i_kind),intent(  out) :: ilat1(npe),istart(npe),jlon1(npe),jstart(npe)
-  logical        ,intent(in   ) :: verbose
+      integer(i_kind),intent(in   ) :: npe,mype,nlat,nlon
+      logical        ,intent(in   ) :: regional
+      logical        ,intent(  out) :: periodic,periodic_s(npe)
+      integer(i_kind),intent(  out) :: lon1,lon2,lat1,lat2
+      integer(i_kind),intent(  out) :: ilat1(npe),istart(npe),jlon1(npe),jstart(npe)
+      logical        ,intent(in   ) :: verbose
 
-  character(len=*), parameter :: myname_='general_deter_subdomain'
-! integer(i_kind)  :: npe2,npsqrt
+      character(len=*), parameter :: myname_='general_deter_subdomain'
 
-! npe2=npe/2
-! npsqrt=sqrt(npe2)
-! if(2*npsqrt*npsqrt == npe)then
-!    nxpe=2*npsqrt
-!    nype=npsqrt
-!    if(mype == 0)write(6,*) ' using nxpe and nype in deter_subdomain ',nxpe,nype
-! end if
-! If a layout is provided, use it for the domain decomposition
-! ------------------------------------------------------------
-  if ( nxPE > 0 .AND. nyPE > 0 ) then
+      if ( nxPE > 0 .AND. nyPE > 0 ) then
+         if( npe/=nxpe*nype ) then
+             call die(myname_,'NPE inconsistent from  NxPE NyPE ',npe)
+         endif
+         call general_deter_subdomain_withLayout(npe,nxPE,nyPE,mype,nlat,nlon,regional, &
+                        periodic,periodic_s,lon1,lon2,lat1,lat2,ilat1,istart,jlon1,jstart,verbose)
+      else
+         call general_deter_subdomain_nolayout(npe,mype,nlat,nlon,regional, &
+                        periodic,periodic_s,lon1,lon2,lat1,lat2,ilat1,istart,jlon1,jstart,verbose)
+      endif
+   end subroutine general_deter_subdomain
 
-     if( npe/=nxpe*nype ) then
-         call die(myname_,'NPE inconsistent from  NxPE NyPE ',npe)
-     endif
-     call general_deter_subdomain_withLayout(npe,nxPE,nyPE,mype,nlat,nlon,regional, &
-                    periodic,periodic_s,lon1,lon2,lat1,lat2,ilat1,istart,jlon1,jstart,verbose)
-
-! Otherwise, use NCEP original algorithm
-! --------------------------------------
-  else
-
-     call general_deter_subdomain_nolayout(npe,mype,nlat,nlon,regional, &
-                    periodic,periodic_s,lon1,lon2,lat1,lat2,ilat1,istart,jlon1,jstart,verbose)
-
-  endif
-
-  end subroutine general_deter_subdomain
-
-!-------------------------------------------------------------------------
-!BOP
-
-  subroutine general_deter_subdomain_withLayout(npe,nxpe,nype,mype,nlat,nlon,regional, &
+   subroutine general_deter_subdomain_withLayout(npe,nxpe,nype,mype,nlat,nlon,regional, &
                     periodic,periodic_s,lon1,lon2,lat1,lat2,ilat1,istart,jlon1,jstart, &
                     verbose)
+      use m_kinds, only: i_kind
+      implicit none
 
-! !USES:
+      integer(i_kind),intent(in   ) :: mype,nxpe,nype
+      integer(i_kind),intent(in   ) :: npe,nlat,nlon
+      logical        ,intent(in   ) :: regional
+      logical        ,intent(  out) :: periodic,periodic_s(npe)
+      integer(i_kind),intent(  out) :: lon1,lon2,lat1,lat2
+      integer(i_kind),intent(  out) :: ilat1(npe),istart(npe),jlon1(npe),jstart(npe)
+      logical,        intent(in   ) :: verbose
 
-  use m_kinds, only: i_kind
+      integer(i_kind) :: i,j,k,istart0, jstart0
+      integer(i_kind) :: imxy(nxpe), jmxy(nype)
+      integer(i_kind) :: im,jm,mm1
 
-  implicit none
+      periodic=.false.
+      periodic_s=.false.
+      im=nlon; jm=nlat
 
-! !INPUT PARAMETERS:
+      call get_local_dims_ ( im,imxy,nxpe )
+      call get_local_dims_ ( jm,jmxy,nype )
 
-  integer(i_kind),intent(in   ) :: mype,nxpe,nype
-  integer(i_kind),intent(in   ) :: npe,nlat,nlon
-  logical        ,intent(in   ) :: regional
-  logical        ,intent(  out) :: periodic,periodic_s(npe)  ! ??
-  integer(i_kind),intent(  out) :: lon1,lon2,lat1,lat2
-  integer(i_kind),intent(  out) :: ilat1(npe),istart(npe),jlon1(npe),jstart(npe)
-  logical,        intent(in   ) :: verbose
+      K=0
+      jstart0 = 1
+      do j=1,nype
+         istart0 = 1
+         if (j>1) then
+            jstart0 = jstart0 + jmxy(J-1)
+         end if
+         do i=1,nxpe
+            k = k + 1
+            ilat1(k) = jmxy(j)
+            istart(k) = jstart0
+            jlon1(k) = imxy(i)
+            if (i>1) then
+               istart0 = istart0 + imxy(i-1)
+            end if
+            jstart(k) = istart0
 
+            if (jlon1(k)==nlon.and..not.regional) then
+               periodic=.true.
+               periodic_s(k)=.true.
+            endif
+         END DO
+      END DO
 
-! !OUTPUT PARAMETERS:
+      mm1=mype+1
+      lat1=ilat1(mm1)
+      lon1=jlon1(mm1)
+      lat2=lat1+2
+      lon2=lon1+2
 
-  ! all the variables in "use gridmod" are defined here
+      if ( verbose ) then
+         do k=1,nxpe*nype
+            write(6,100) k,istart(k),jstart(k),ilat1(k),jlon1(k),lat1*lon1
+         end do
+      end if
+100   format('general_DETER_SUBDOMAIN_withlayout:  task,istart,jstart,ilat1,jlon1=',6(i6,1x))
+   end subroutine general_deter_subdomain_withLayout
 
-! !DESCRIPTION: determine GSI subdomains using a layout
-!
-! !REVISION HISTORY:
-!
-!   2006-06-27  cruz
-!
-! !REMARKS:
-!   language: f90
-!   machine:  ibm rs/6000 sp; sgi origin 2000; compaq/hp
-!
-! !AUTHOR:
-!    cruz           org: gmao                date: 2006-06-27
-!
-! !REVISION HISTORY:
-!   2011-04-07 todling  embed in this package; update argument list
-!   2015-02-17 trayanov revamp; made consistent with MAPL
-!
-!EOP
-!-------------------------------------------------------------------------
+   subroutine get_local_dims_ ( dim_world,dim,ndes )
+      implicit none
+      integer(i_kind),intent(in   ) :: dim_world, ndes
+      integer(i_kind),intent(inout) :: dim(0:ndes-1)
+      integer(i_kind) n,im,rm
 
-! Declare local variables
-
-  integer(i_kind) :: i,j,k,istart0, jstart0
-  integer(i_kind) :: imxy(nxpe), jmxy(nype)
-  integer(i_kind) :: im,jm,mm1
-
-! start
-
-  periodic=.false.
-  periodic_s=.false.
-  im=nlon; jm=nlat
- 
-  call get_local_dims_ ( im,imxy,nxpe )
-  call get_local_dims_ ( jm,jmxy,nype )
-
-! compute subdomain boundaries  (axis indices)
-
-! compute local subdomain (offset and sizes)
-
-  K=0
-  jstart0 = 1
-  do j=1,nype
-     istart0 = 1
-     if (j>1) then
-        jstart0 = jstart0 + jmxy(J-1)
-     end if
-     do i=1,nxpe
-        k = k + 1
-        ilat1(k) = jmxy(j)
-        istart(k) = jstart0
-        jlon1(k) = imxy(i)
-        if (i>1) then
-           istart0 = istart0 + imxy(i-1)
-        end if
-        jstart(k) = istart0
-
-        if (jlon1(k)==nlon.and..not.regional) then
-           periodic=.true.
-           periodic_s(k)=.true.
-        endif
-!@        if (.not.regional) then
-!@           if (I==1 .or. I==NXPE) then
-!@              periodic_s(k) = .true.
-!@           end if
-!@        end if
-     END DO
-  END DO
-
-! Set number of latitude and longitude for given subdomain
-  mm1=mype+1
-  lat1=ilat1(mm1)
-  lon1=jlon1(mm1)
-  lat2=lat1+2
-  lon2=lon1+2
-!@  periodic=periodic_s(mm1)
-
-  if ( verbose ) then
-     do k=1,nxpe*nype
-!       if(mype == 0) &
-             write(6,100) k,istart(k),jstart(k),ilat1(k),jlon1(k),lat1*lon1
-     end do
-  end if
-100 format('general_DETER_SUBDOMAIN_withlayout:  task,istart,jstart,ilat1,jlon1=',6(i6,1x))
-  
-
-  return
-
-  end subroutine general_deter_subdomain_withLayout
-
-  subroutine get_local_dims_ ( dim_world,dim,ndes )
-!$$$  subprogram documentation block
-!                .      .    .                                       .
-! subprogram:    get_local_dims
-!   prgmmr:                  org                      date:
-!
-! abstract:
-!
-! program history log:
-!   2009-08-04  lueken - added subprogram doc block
-!
-!   input argument list:
-!    dim_world
-!    ndes
-!    dim
-!
-!   output argument list:
-!    dim
-!
-! attributes:
-!   language: f90
-!   machine:
-!
-!$$$ end documentation block
-
-   implicit   none
-
-   integer(i_kind),intent(in   ) :: dim_world, ndes
-   integer(i_kind),intent(inout) :: dim(0:ndes-1)
-
-   integer(i_kind)    n,im,rm
-
-   im = dim_world/ndes
-   rm = dim_world-ndes*im
-   do n=0,ndes-1
-      dim(n) = im
-      if( n<=rm-1 ) dim(n) = im+1
-   enddo
+      im = dim_world/ndes
+      rm = dim_world-ndes*im
+      do n=0,ndes-1
+         dim(n) = im
+         if( n<=rm-1 ) dim(n) = im+1
+      enddo
    end subroutine get_local_dims_
 
    subroutine general_deter_subdomain_nolayout(npe,mype,nlat,nlon,regional, &
                     periodic,periodic_s,lon1,lon2,lat1,lat2,ilat1,istart,jlon1,jstart,&
                     verbose)
-!$$$  subprogram documentation block
-!                .      .    .                                       .
-! subprogram:    general_deter_subdomain_nolayout   perform domain decomposition
-!   prgmmr: weiyu yang       org: np20                date: 1998-05-14
-!
-! abstract: Given an array of the observation computation load and
-!           the number of available mpi tasks (npe), this routine 
-!           decomposes the total analysis grid into npe subdomains
-!
-! program history log:
-!   1998-05-14  weiyu yang
-!   1999-08-24  derber, j., treadon, r., yang, w., first frozen mpp version
-!   2004-06-01  treadon - simplify algorithm
-!   2004-07-28  treadon - add only to module use, add intent in/out
-!   2005-10-17  derber - rewrite routine using simpler algorithm
-!   2005-10-26  treadon - correct error in 100 format text
-!   2008-06-04  safford - rm unused vars
-!   2008-09-05  lueken - merged ed's changes into q1fy09 code
-!   2010-02-12  parrish - make copy for use in general_sub2grid_mod
-!   2010-03-02  parrish - add regional flag to input.  if regional=.true., 
-!                           then periodic, periodic_s=.false. always.  this corrects a bug
-!                           in existing code.  (never a problem, except when npe=1).
-!
-!   input argument list:
-!     mype      - mpi task number
-!
-!   output argument list:
-!
-! attributes:
-!   language: f90
-!   machine:  ibm RS/6000 SP
-!
-!$$$
       implicit none
 
-!     Declare passed variables
       integer(i_kind),intent(in   ) :: npe,mype,nlat,nlon
       logical        ,intent(in   ) :: regional
       logical        ,intent(  out) :: periodic,periodic_s(npe)
@@ -887,21 +1107,16 @@ end subroutine get_iuse_pe
       integer(i_kind),intent(  out) :: ilat1(npe),istart(npe),jlon1(npe),jstart(npe)
       logical,        intent(in   ) :: verbose
 
-!     Declare local variables
       integer(i_kind) npts,nrnc,iinum,iileft,jrows,jleft,k,i,jjnum
       integer(i_kind) j,mm1,iicnt,ipts,jjleft
       integer(i_kind),dimension(npe+1):: iiend,jjend,iistart
       real(r_kind):: anperpe
 
-!************************************************************************
       periodic=.false.
       periodic_s=.false.
-!     Compute number of points on full grid and target number of
-!     point per mpi task (pe)
       npts=nlat*nlon
       anperpe=float(npts)/float(npe)
 
-!     Start with square subdomains
       nrnc=sqrt(anperpe)
       iinum=nlon/nrnc
       if(iinum==0) iinum=1
@@ -910,7 +1125,6 @@ end subroutine get_iuse_pe
       jrows=npe/iinum
       jleft=npe-jrows*iinum
 
-!     Adjust subdomain boundaries
       k=0
       istart=1
       jstart=1
@@ -940,54 +1154,26 @@ end subroutine get_iuse_pe
                  write(6,100) k-1,istart(k),jstart(k),ilat1(k),jlon1(k)
          end do
       end do
-    100 format('general_DETER_SUBDOMAIN_nolayout:  task,istart,jstart,ilat1,jlon1=',6(i6,1x))
+100   format('general_DETER_SUBDOMAIN_nolayout:  task,istart,jstart,ilat1,jlon1=',6(i6,1x))
 
-
-! Set number of latitude and longitude for given subdomain
       mm1=mype+1
       lat1=ilat1(mm1)
       lon1=jlon1(mm1)
       lat2=lat1+2
       lon2=lon1+2
-  
-      return
-
    end subroutine general_deter_subdomain_nolayout
 
+   ! =========================================================================
+   ! OPTIMIZED SINGLE-PRECISION SUB2GRID / GRID2SUB
+   ! =========================================================================
+
    subroutine general_sub2grid_r_single_rank11(s,sub_vars,grid_vars)
-!$$$  subprogram documentation block
-!                .      .    .                                       .
-! subprogram:    general_sub2grid_r_single_rank11  rank-1x1 interface to general_sub2grid_r
-!   prgmmr: todling          org: np22                date: 2011-08-29
-!
-! abstract: see general_sub2grid_r_single_rank4
-!
-! program history log:
-!   2010-02-11  parrish, initial documentation
-!   2011-07-26  todling, rank-1 interface
-!   2014-12-03  derber - make similar optimization changes already in code for
-!                      double precision.
-!
-!   input argument list:
-!     s          - structure variable, contains all necessary information for
-!                    moving this set of subdomain variables sub_vars to
-!                    the corresponding set of full horizontal grid variables.
-!     sub_vars   - input grid values in vertical subdomain mode (contains one halo row)
-!
-!   output argument list:
-!     grid_vars  - output grid values in horizontal slab mode.
-!
-! attributes:
-!   language: f90
-!   machine:  ibm RS/6000 SP
-!
-!$$$
       use m_rerank, only: rerank
       implicit none
 
       type(sub2grid_info),intent(in   ) :: s
       real(r_single),     intent(in   ) :: sub_vars(:)
-      real(r_single),    intent(inout)  :: grid_vars(:)
+      real(r_single),     intent(inout) :: grid_vars(:)
 
       real(r_single),pointer,dimension(:,:,:,:) :: sub_vars_r4=>NULL()
       real(r_single),pointer,dimension(:,:,:,:) :: grid_vars_r4=>NULL()
@@ -997,35 +1183,9 @@ end subroutine get_iuse_pe
       grid_vars_r4 => rerank(grid_vars,mold4,(/s%inner_vars,s%nlat,s%nlon,s%kend_alloc-s%kbegin_loc+1/))
 
       call general_sub2grid_r_single_rank4(s,sub_vars_r4,grid_vars_r4)
-
    end subroutine general_sub2grid_r_single_rank11
 
    subroutine general_sub2grid_r_single_rank14(s,sub_vars,grid_vars)
-!$$$  subprogram documentation block
-!                .      .    .                                       .
-! subprogram:    general_sub2grid_r_single_rank14  rank-1x4 interface to general_sub2grid_r
-!   prgmmr: todling          org: np22                date: 2011-07-26
-!
-! abstract: see general_sub2grid_r_single_rank4
-!
-! program history log:
-!   2010-02-11  parrish, initial documentation
-!   2011-07-26  todling, rank-1 interface
-!
-!   input argument list:
-!     s          - structure variable, contains all necessary information for
-!                    moving this set of subdomain variables sub_vars to
-!                    the corresponding set of full horizontal grid variables.
-!     sub_vars   - input grid values in vertical subdomain mode (contains one halo row)
-!
-!   output argument list:
-!     grid_vars  - output grid values in horizontal slab mode.
-!
-! attributes:
-!   language: f90
-!   machine:  ibm RS/6000 SP
-!
-!$$$
       use m_rerank, only: rerank
       implicit none
 
@@ -1036,181 +1196,111 @@ end subroutine get_iuse_pe
       real(r_single),pointer,dimension(:,:,:,:) :: sub_vars_r4=>NULL()
       integer(i_kind) mold4(2,2,2,2)
 
-      sub_vars_r4  => rerank(sub_vars,mold4,(/s%inner_vars,s%lat2,s%lon2,s%num_fields/))
+      sub_vars_r4 => rerank(sub_vars,mold4,(/s%inner_vars,s%lat2,s%lon2,s%num_fields/))
 
       call general_sub2grid_r_single_rank4(s,sub_vars_r4,grid_vars)
-
    end subroutine general_sub2grid_r_single_rank14
 
    subroutine general_sub2grid_r_single_rank4(s,sub_vars,grid_vars)
-!$$$  subprogram documentation block
-!                .      .    .                                       .
-! subprogram:    general_sub2grid_r_single_rank4  convert from subdomains to full horizontal grid
-!   prgmmr: parrish          org: np22                date: 2010-02-11
-!
-! abstract: generalized version of sub2grid--uses only gsi module kinds.
-!              All information needed is contained in the structure variable
-!              "s", instead of various modules.  This allows
-!              for easy adaptation for any collection/ordering of variables
-!              defined on subdomains, which need to be made available on
-!              full horizontal grid for horizontal operations.
-!              The structure variable is specified by subroutine general_sub2grid_setup.
-!              This version works with single precision (4-byte) real variables.
-!              Input sub_vars, the desired arrays on horizontal subdomains, has one
-!              halo row, for now, which is filled with zero, since for ensemble use,
-!              there is no need for a halo, but is easiest for now to keep it.
-!              A later version will have variable number of halo rows, filled with proper values.
-!
-! program history log:
-!   2010-02-11  parrish, initial documentation
-!
-!   input argument list:
-!     s          - structure variable, contains all necessary information for
-!                    moving this set of subdomain variables sub_vars to
-!                    the corresponding set of full horizontal grid variables.
-!     sub_vars   - input grid values in vertical subdomain mode (contains one halo row)
-!
-!   output argument list:
-!     grid_vars  - output grid values in horizontal slab mode.
-!
-! attributes:
-!   language: f90
-!   machine:  ibm RS/6000 SP
-!
-!$$$
-      use m_mpimod, only: gsi_mpi_comm_world,mpi_real4
+      use m_mpimod, only: gsi_mpi_comm_world
       implicit none
 
       type(sub2grid_info),intent(in   ) :: s
       real(r_single),     intent(in   ) :: sub_vars(s%inner_vars,s%lat2,s%lon2,s%num_fields)
       real(r_single),     intent(  out) :: grid_vars(s%inner_vars,s%nlat,s%nlon,s%kbegin_loc:s%kend_alloc)
 
-      real(r_single) :: sub_vars0(s%inner_vars,s%lat1,s%lon1,s%num_fields)
-      real(r_single) :: work(s%inner_vars,s%itotsub*(s%kend_alloc-s%kbegin_loc+1)) 
-      integer(i_kind) iloc,iskip,i,i0,ii,j,j0,k,n,k_in,ilat,jlon,ierror,ioffset
-      integer(i_long) mpi_string
+      integer(i_long) :: ioff, isp
+      integer(i_kind) :: i, j, k, n, ii, nthr, ierror
+      integer(c_int)  :: rc
 
-!    remove halo row
-!$omp parallel do  schedule(dynamic,1) private(k,j,j0,i0,i,ii)
-      do k=1,s%num_fields
-         do j=2,s%lon2-1
-            j0=j-1
-            do i=2,s%lat2-1
-               i0=i-1
-               do ii=1,s%inner_vars
-                  sub_vars0(ii,i0,j0,k)=sub_vars(ii,i,j,k)
+      if (s%num_fields <= 0) return
+      if (.not. c_associated(s%ws%c_sub_vars0_r4)) call ensure_pinned_r4_(s, .false.)
+
+      if (s%inner_vars == 1) then
+         !$omp parallel do schedule(static) private(k,j,i)
+         do k = 1, s%num_fields
+            do j = 2, s%lon2 - 1
+               do i = 2, s%lat2 - 1
+                  s%ws%sub_vars0_r4(1, i-1, j-1, k) = sub_vars(1, i, j, k)
                end do
             end do
          end do
-      end do
-      call mpi_type_contiguous(s%inner_vars,mpi_real4,mpi_string,ierror)
-      call mpi_type_commit(mpi_string,ierror)
-
-      call mpi_alltoallv(sub_vars0,s%recvcounts,s%rdispls,mpi_string, &
-                        work,s%sendcounts,s%sdispls,mpi_string,gsi_mpi_comm_world,ierror)
-
-      call mpi_type_free(mpi_string,ierror)
-
-      k_in=s%kend_loc-s%kbegin_loc+1
-
-! Load grid_vars array in desired order
-!$omp parallel do  schedule(dynamic,1) private(k,iskip,iloc,n,i,ilat,jlon,ii,ioffset)
-      do k=s%kbegin_loc,s%kend_loc
-         iskip=0
-         iloc=0
-         do n=1,s%npe
-            if (n/=1) then
-               iskip=iskip+s%ijn(n-1)*k_in
-            end if
-            ioffset=iskip+(k-s%kbegin_loc)*s%ijn(n)
-            do i=1,s%ijn(n)
-               iloc=iloc+1
-               ilat=s%ltosi(iloc)
-               jlon=s%ltosj(iloc)
-               do ii=1,s%inner_vars
-                  grid_vars(ii,ilat,jlon,k)=work(ii,i + ioffset)
+      else
+         !$omp parallel do schedule(static) private(k,j,i,ii)
+         do k = 1, s%num_fields
+            do j = 2, s%lon2 - 1
+               do i = 2, s%lat2 - 1
+                  do ii = 1, s%inner_vars
+                     s%ws%sub_vars0_r4(ii, i-1, j-1, k) = sub_vars(ii, i, j, k)
+                  end do
                end do
             end do
          end do
-      end do
+      end if
 
+      if (s%ws%comm_mode >= GSI_COMM_PERSIST_P2P .and. c_associated(s%ws%req_s2g_r4)) then
+         rc = gsi_persist_exec_f(s%ws%req_s2g_r4)
+      else
+         call mpi_alltoallv(s%ws%sub_vars0_r4,s%recvcounts,s%rdispls,s%ws%mpi_type_r4, &
+                            s%ws%work_r4,s%sendcounts,s%sdispls,s%ws%mpi_type_r4,gsi_mpi_comm_world,ierror)
+      end if
+
+      if (s%nlevs_loc > 0) then
+         nthr = omp_get_max_threads()
+         if (s%nlevs_loc >= nthr) then
+            !$omp parallel do schedule(static) private(k,n,i,ii,ioff,isp)
+            do k = s%kbegin_loc, s%kend_loc
+               do n = 1, s%npe
+                  ioff = s%peer_work_off_g(n) + int(k - s%kbegin_loc, i_long) * int(s%ijn(n), i_long)
+                  isp  = int(s%displs_g(n), i_long)
+                  do i = 1, s%ijn(n)
+                     do ii = 1, s%inner_vars
+                        grid_vars(ii, s%ltosi(isp + i), s%ltosj(isp + i), k) = s%ws%work_r4(ii, ioff + i)
+                     end do
+                  end do
+               end do
+            end do
+         else
+            !$omp parallel do collapse(2) schedule(static) private(n,k,i,ii,ioff,isp)
+            do n = 1, s%npe
+               do k = s%kbegin_loc, s%kend_loc
+                  ioff = s%peer_work_off_g(n) + int(k - s%kbegin_loc, i_long) * int(s%ijn(n), i_long)
+                  isp  = int(s%displs_g(n), i_long)
+                  do i = 1, s%ijn(n)
+                     do ii = 1, s%inner_vars
+                        grid_vars(ii, s%ltosi(isp + i), s%ltosj(isp + i), k) = s%ws%work_r4(ii, ioff + i)
+                     end do
+                  end do
+               end do
+            end do
+         end if
+      end if
    end subroutine general_sub2grid_r_single_rank4
 
    subroutine general_grid2sub_r_single_rank11(s,grid_vars,sub_vars)
-!$$$  subprogram documentation block
-!                .      .    .                                       .
-! subprogram:    general_grid2sub_r_single_rank11  rank-1x1 interface to general_grid2sub_r
-!   prgmmr: todling          org: np22                date: 2011-08-29
-!
-! abstract: see general_grid2sub_r_single_rank4
-!
-! program history log:
-!   2010-02-11  parrish, initial documentation
-!   2011-07-26  todling, rank-1 interface
-!
-!   input argument list:
-!     s          - structure variable, contains all necessary information for
-!                    moving this set of subdomain variables sub_vars to
-!                    the corresponding set of full horizontal grid variables.
-!     grid_vars  - input grid values in horizontal slab mode.
-!
-!   output argument list:
-!     sub_vars   - output grid values in vertical subdomain mode
-!
-! attributes:
-!   language: f90
-!   machine:  ibm RS/6000 SP
-!
-!$$$
       use m_rerank, only: rerank
       implicit none
 
       type(sub2grid_info),intent(in   ) :: s
-      real(r_single), intent(in   )     :: grid_vars(:)
+      real(r_single),     intent(in   ) :: grid_vars(:)
       real(r_single),     intent(inout) :: sub_vars(:)
 
       real(r_single),pointer,dimension(:,:,:,:) :: grid_vars_r4=>NULL()
       real(r_single),pointer,dimension(:,:,:,:) :: sub_vars_r4=>NULL()
       integer(i_kind) mold4(2,2,2,2)
 
-      grid_vars_r4=> rerank(grid_vars,mold4,(/s%inner_vars,s%nlat,s%nlon,s%kend_alloc-s%kbegin_loc+1/))
-      sub_vars_r4 => rerank(sub_vars, mold4,(/s%inner_vars,s%lat2,s%lon2,s%num_fields/))
+      grid_vars_r4 => rerank(grid_vars,mold4,(/s%inner_vars,s%nlat,s%nlon,s%kend_alloc-s%kbegin_loc+1/))
+      sub_vars_r4  => rerank(sub_vars, mold4,(/s%inner_vars,s%lat2,s%lon2,s%num_fields/))
 
       call general_grid2sub_r_single_rank4(s,grid_vars_r4,sub_vars_r4)
-
    end subroutine general_grid2sub_r_single_rank11
 
    subroutine general_grid2sub_r_single_rank41(s,grid_vars,sub_vars)
-!$$$  subprogram documentation block
-!                .      .    .                                       .
-! subprogram:    general_grid2sub_r_single_rank41  rank-4x1 interface to general_grid2sub_r
-!   prgmmr: todling          org: np22                date: 2011-07-26
-!
-! abstract: see general_grid2sub_r_single_rank4
-!
-! program history log:
-!   2010-02-11  parrish, initial documentation
-!   2011-07-26  todling, rank-1 interface
-!
-!   input argument list:
-!     s          - structure variable, contains all necessary information for
-!                    moving this set of subdomain variables sub_vars to
-!                    the corresponding set of full horizontal grid variables.
-!     grid_vars  - input grid values in horizontal slab mode.
-!
-!   output argument list:
-!     sub_vars   - output grid values in vertical subdomain mode
-!
-! attributes:
-!   language: f90
-!   machine:  ibm RS/6000 SP
-!
-!$$$
       use m_rerank, only: rerank
       implicit none
 
       type(sub2grid_info),intent(in   ) :: s
-      real(r_single), intent(in   )     :: grid_vars(s%inner_vars,s%nlat,s%nlon,s%kbegin_loc:s%kend_alloc)
+      real(r_single),     intent(in   ) :: grid_vars(s%inner_vars,s%nlat,s%nlon,s%kbegin_loc:s%kend_alloc)
       real(r_single),     intent(inout) :: sub_vars(:)
 
       real(r_single),pointer,dimension(:,:,:,:) :: sub_vars_r4=>NULL()
@@ -1219,119 +1309,79 @@ end subroutine get_iuse_pe
       sub_vars_r4 => rerank(sub_vars,mold4,(/s%inner_vars,s%lat2,s%lon2,s%num_fields/))
 
       call general_grid2sub_r_single_rank4(s,grid_vars,sub_vars_r4)
-
    end subroutine general_grid2sub_r_single_rank41
 
    subroutine general_grid2sub_r_single_rank4(s,grid_vars,sub_vars)
-!$$$  subprogram documentation block
-!                .      .    .                                       .
-! subprogram:    general_sub2grid  convert from subdomains to full horizontal grid
-!   prgmmr: parrish          org: np22                date: 2010-02-11
-!
-! abstract: generalized version of grid2sub--uses only gsi module kinds.
-!              All information needed is contained in the structure variable
-!              "s", instead of various modules.  This allows
-!              for easy adaptation for any collection/ordering of variables
-!              defined on subdomains, which need to be made available on
-!              full horizontal grid for horizontal operations.
-!              The structure variable is specified by subroutine general_sub2grid_setup.
-!              This version works with single precision (4-byte) real variables.
-!              Output sub_vars, the desired arrays on horizontal subdomains, has one 
-!              halo row, for now, which is filled with zero, since for ensemble use,
-!              there is no need for a halo, but is easiest for now to keep it.
-!              A later version will have variable number of halo rows, filled with proper values.
-!
-! program history log:
-!   2010-02-11  parrish, initial documentation
-!   2010-03-02  parrish - remove setting halo to zero in output
-!   2014-12-03  derber - make similar optimization changes already in code for
-!                      double precision.
-!
-!   input argument list:
-!     s          - structure variable, contains all necessary information for
-!                    moving this set of subdomain variables sub_vars to
-!                    the corresponding set of full horizontal grid variables.
-!     grid_vars  - input grid values in horizontal slab mode.
-!
-!   output argument list:
-!     sub_vars   - output grid values in vertical subdomain mode
-!
-! attributes:
-!   language: f90
-!   machine:  ibm RS/6000 SP
-!
-!$$$
-      use constants, only: zero
-      use m_mpimod, only: gsi_mpi_comm_world,mpi_real4
+      use m_mpimod, only: gsi_mpi_comm_world
       implicit none
 
-      type(sub2grid_info),intent(in   ) :: s
-      real(r_single), intent(in   )     :: grid_vars(s%inner_vars,s%nlat,s%nlon,s%kbegin_loc:s%kend_alloc)
-      real(r_single),     intent(  out) :: sub_vars(s%inner_vars,s%lat2,s%lon2,s%num_fields)
+      type(sub2grid_info),    intent(in   ) :: s
+      real(r_single),         intent(in   ) :: grid_vars(s%inner_vars,s%nlat,s%nlon,s%kbegin_loc:s%kend_alloc)
+      real(r_single), target, intent(  out) :: sub_vars(s%inner_vars,s%lat2,s%lon2,s%num_fields)
 
-      real(r_single) :: temp(s%inner_vars,s%itotsub*(s%kend_loc-s%kbegin_loc+1))
-      integer(i_kind) iloc,i,ii,k,n,ilat,jlon,ierror,icount
-      integer(i_kind),dimension(s%npe) ::iskip
-      integer(i_long) mpi_string
+      integer(i_long) :: ioff, isp
+      integer(i_kind) :: i, j, k, n, ii, nthr, ierror
+      integer(c_int)  :: rc
 
-!     reorganize for eventual distribution to local domains
-      iskip(1)=0
-      do n=2,s%npe
-        iskip(n)=iskip(n-1)+s%ijn_s(n-1)*(s%kend_loc-s%kbegin_loc+1)
-      end do
-!$omp parallel do  schedule(dynamic,1) private(n,k,i,jlon,ii,ilat,iloc,icount)
-      do k=s%kbegin_loc,s%kend_loc
-         icount=0
-         do n=1,s%npe
-            iloc=iskip(n)+(k-s%kbegin_loc)*s%ijn_s(n)
-            do i=1,s%ijn_s(n)
-               iloc=iloc+1
-               icount=icount+1
-               ilat=s%ltosi_s(icount)
-               jlon=s%ltosj_s(icount)
-               do ii=1,s%inner_vars
-                  temp(ii,iloc)=grid_vars(ii,ilat,jlon,k)
+      if (s%num_fields <= 0) return
+      if (.not. c_associated(s%ws%c_work_r4)) call ensure_pinned_r4_(s, .false.)
+
+      if (s%nlevs_loc > 0) then
+         nthr = omp_get_max_threads()
+         if (s%nlevs_loc >= nthr) then
+            !$omp parallel do schedule(static) private(k,n,i,ii,ioff,isp)
+            do k = s%kbegin_loc, s%kend_loc
+               do n = 1, s%npe
+                  ioff = s%peer_work_off_s(n) + int(k - s%kbegin_loc, i_long) * int(s%ijn_s(n), i_long)
+                  isp  = int(s%displs_s(n), i_long)
+                  do i = 1, s%ijn_s(n)
+                     do ii = 1, s%inner_vars
+                        s%ws%work_r4(ii, ioff + i) = grid_vars(ii, s%ltosi_s(isp + i), s%ltosj_s(isp + i), k)
+                     end do
+                  end do
                end do
             end do
-         end do
-      end do
+         else
+            !$omp parallel do collapse(2) schedule(static) private(n,k,i,ii,ioff,isp)
+            do n = 1, s%npe
+               do k = s%kbegin_loc, s%kend_loc
+                  ioff = s%peer_work_off_s(n) + int(k - s%kbegin_loc, i_long) * int(s%ijn_s(n), i_long)
+                  isp  = int(s%displs_s(n), i_long)
+                  do i = 1, s%ijn_s(n)
+                     do ii = 1, s%inner_vars
+                        s%ws%work_r4(ii, ioff + i) = grid_vars(ii, s%ltosi_s(isp + i), s%ltosj_s(isp + i), k)
+                     end do
+                  end do
+               end do
+            end do
+         end if
+      end if
 
-
-      call mpi_type_contiguous(s%inner_vars,mpi_real4,mpi_string,ierror)
-      call mpi_type_commit(mpi_string,ierror)
-
-      call mpi_alltoallv(temp,s%sendcounts_s,s%sdispls_s,mpi_string, &
-                        sub_vars,s%recvcounts_s,s%rdispls_s,mpi_string,gsi_mpi_comm_world,ierror)
-      call mpi_type_free(mpi_string,ierror)
-
+      if (s%ws%comm_mode >= GSI_COMM_PERSIST_P2P .and. c_associated(s%ws%req_g2s_r4)) then
+         rc = gsi_persist_exec_f(s%ws%req_g2s_r4)
+         if (.not. c_associated(s%ws%bound_g2s_dst_r4, c_loc(sub_vars(1,1,1,1)))) then
+            !$omp parallel do schedule(static) private(k,j,i,ii)
+            do k = 1, s%num_fields
+               do j = 1, s%lon2
+                  do i = 1, s%lat2
+                     do ii = 1, s%inner_vars
+                        sub_vars(ii, i, j, k) = s%ws%g2s_recv_r4(ii, i, j, k)
+                     end do
+                  end do
+               end do
+            end do
+         end if
+      else
+         call mpi_alltoallv(s%ws%work_r4,s%sendcounts_s,s%sdispls_s,s%ws%mpi_type_r4, &
+                            sub_vars,s%recvcounts_s,s%rdispls_s,s%ws%mpi_type_r4,gsi_mpi_comm_world,ierror)
+      end if
    end subroutine general_grid2sub_r_single_rank4
 
+   ! =========================================================================
+   ! OPTIMIZED DOUBLE-PRECISION SUB2GRID / GRID2SUB
+   ! =========================================================================
+
    subroutine general_sub2grid_r_double_rank11(s,sub_vars,grid_vars)
-!$$$  subprogram documentation block
-!                .      .    .                                       .
-! subprogram:    general_sub2grid_r_double_rank11 rank-1x1 interface
-!   prgmmr: todling          org: np22                date: 2011-08-29
-!
-! abstract: see general_sub2grid_r_double_rank4
-!
-! program history log:
-!   2010-02-11  parrish, initial documentation
-!   2011-07-26  todling, rank-1 interface
-!
-!   input argument list:
-!     s          - structure variable, contains all necessary information for
-!                    moving this set of subdomain variables sub_vars to
-!                    the corresponding set of full horizontal grid variables.
-!     sub_vars   - input grid values in vertical subdomain mode
-!
-!   output argument list:
-!     grid_vars  - output grid values in horizontal slab mode.
-!
-! attributes:
-!   language: f90
-!   machine:  ibm RS/6000 SP
-!
-!$$$
       use m_rerank, only: rerank
       implicit none
 
@@ -1347,35 +1397,9 @@ end subroutine get_iuse_pe
       grid_vars_r4 => rerank(grid_vars,mold4,(/s%inner_vars,s%nlat,s%nlon,s%kend_alloc-s%kbegin_loc+1/))
 
       call general_sub2grid_r_double_rank4(s,sub_vars_r4,grid_vars_r4)
-
    end subroutine general_sub2grid_r_double_rank11
 
    subroutine general_sub2grid_r_double_rank14(s,sub_vars,grid_vars)
-!$$$  subprogram documentation block
-!                .      .    .                                       .
-! subprogram:    general_sub2grid_r_double_rank14 rank-1x4 interface
-!   prgmmr: todling          org: np22                date: 2011-07-26
-!
-! abstract: see general_sub2grid_r_double_rank4
-!
-! program history log:
-!   2010-02-11  parrish, initial documentation
-!   2011-07-26  todling, rank-1 interface
-!
-!   input argument list:
-!     s          - structure variable, contains all necessary information for
-!                    moving this set of subdomain variables sub_vars to
-!                    the corresponding set of full horizontal grid variables.
-!     sub_vars   - input grid values in vertical subdomain mode
-!
-!   output argument list:
-!     grid_vars  - output grid values in horizontal slab mode.
-!
-! attributes:
-!   language: f90
-!   machine:  ibm RS/6000 SP
-!
-!$$$
       use m_rerank, only: rerank
       implicit none
 
@@ -1386,131 +1410,117 @@ end subroutine get_iuse_pe
       real(r_double),pointer,dimension(:,:,:,:) :: sub_vars_r4=>NULL()
       integer(i_kind) mold4(2,2,2,2)
 
-      sub_vars_r4  => rerank(sub_vars,mold4,(/s%inner_vars,s%lat2,s%lon2,s%num_fields/))
+      sub_vars_r4 => rerank(sub_vars,mold4,(/s%inner_vars,s%lat2,s%lon2,s%num_fields/))
 
       call general_sub2grid_r_double_rank4(s,sub_vars_r4,grid_vars)
-
    end subroutine general_sub2grid_r_double_rank14
 
    subroutine general_sub2grid_r_double_rank4(s,sub_vars,grid_vars)
-!$$$  subprogram documentation block
-!                .      .    .                                       .
-! subprogram:    general_sub2grid_r_double_rank4  convert from subdomains to full horizontal grid
-!   prgmmr: parrish          org: np22                date: 2010-02-11
-!
-! abstract: generalized version of sub2grid--uses only gsi module kinds.
-!              All information needed is contained in the structure variable
-!              "s", instead of various modules.  This allows
-!              for easy adaptation for any collection/ordering of variables
-!              defined on subdomains, which need to be made available on
-!              full horizontal grid for horizontal operations.
-!              The structure variable is specified by subroutine general_sub2grid_setup.
-!              This version works with double precision (8-byte) real variables.
-!              Input sub_vars, the desired arrays on horizontal subdomains, has one
-!              halo row, for now, which is filled with zero, since for ensemble use,
-!              there is no need for a halo, but is easiest for now to keep it.
-!              A later version will have variable number of halo rows, filled with proper values.
-!
-! program history log:
-!   2010-02-11  parrish, initial documentation
-!
-!   input argument list:
-!     s          - structure variable, contains all necessary information for
-!                    moving this set of subdomain variables sub_vars to
-!                    the corresponding set of full horizontal grid variables.
-!     sub_vars   - input grid values in vertical subdomain mode
-!
-!   output argument list:
-!     grid_vars  - output grid values in horizontal slab mode.
-!
-! attributes:
-!   language: f90
-!   machine:  ibm RS/6000 SP
-!
-!$$$
-      use m_mpimod, only: gsi_mpi_comm_world,mpi_real8
+      use m_mpimod, only: gsi_mpi_comm_world
       implicit none
 
       type(sub2grid_info),intent(in   ) :: s
       real(r_double),     intent(in   ) :: sub_vars(s%inner_vars,s%lat2,s%lon2,s%num_fields)
-      real(r_double),    intent(  out)  :: grid_vars(s%inner_vars,s%nlat,s%nlon,s%kbegin_loc:s%kend_alloc)
+      real(r_double),     intent(  out) :: grid_vars(s%inner_vars,s%nlat,s%nlon,s%kbegin_loc:s%kend_alloc)
 
-      real(r_double) :: sub_vars0(s%inner_vars,s%lat1,s%lon1,s%num_fields)
-      real(r_double) :: work(s%inner_vars,s%itotsub*(s%kend_alloc-s%kbegin_loc+1)) 
-      integer(i_kind) iloc,iskip,i,i0,ii,j,j0,k,n,k_in,ilat,jlon,ierror,ioffset
-      integer(i_long) mpi_string
+      integer(i_long) :: ioff, isp
+      integer(i_kind) :: i, j, k, n, ii, nthr, ierror
+      integer(c_int)  :: rc
 
-!    remove halo row
-!$omp parallel do  schedule(dynamic,1) private(k,j,j0,i0,i,ii)
-      do k=1,s%num_fields
-         do j=2,s%lon2-1
-            j0=j-1
-            do i=2,s%lat2-1
-               i0=i-1
-               do ii=1,s%inner_vars
-                  sub_vars0(ii,i0,j0,k)=sub_vars(ii,i,j,k)
+      if (s%num_fields <= 0) return
+      if (.not. c_associated(s%ws%c_sub_vars0_r8)) call ensure_pinned_r8_(s, .false.)
+
+      ! 1. Static k-scheduled OpenMP Halo Stripping (2D SIMD slice fusion)
+      if (s%inner_vars == 1) then
+         !$omp parallel do schedule(static) private(k,j,i)
+         do k = 1, s%num_fields
+            do j = 2, s%lon2 - 1
+               do i = 2, s%lat2 - 1
+                  s%ws%sub_vars0_r8(1, i-1, j-1, k) = sub_vars(1, i, j, k)
                end do
             end do
          end do
-      end do
-      call mpi_type_contiguous(s%inner_vars,mpi_real8,mpi_string,ierror)
-      call mpi_type_commit(mpi_string,ierror)
-
-      call mpi_alltoallv(sub_vars0,s%recvcounts,s%rdispls,mpi_string, &
-                        work,s%sendcounts,s%sdispls,mpi_string,gsi_mpi_comm_world,ierror)
-
-      call mpi_type_free(mpi_string,ierror)
-
-      k_in=s%kend_loc-s%kbegin_loc+1
-
-
-! Load grid_vars array in desired order
-!$omp parallel do  schedule(dynamic,1) private(k,iskip,iloc,n,i,ilat,jlon,ii,ioffset)
-      do k=s%kbegin_loc,s%kend_loc
-         iskip=0
-         iloc=0
-         do n=1,s%npe
-            ioffset=iskip+(k-s%kbegin_loc)*s%ijn(n)
-            do i=1,s%ijn(n)
-               iloc=iloc+1
-               ilat=s%ltosi(iloc)
-               jlon=s%ltosj(iloc)
-               do ii=1,s%inner_vars
-                grid_vars(ii,ilat,jlon,k)=work(ii,i + ioffset)
+      else
+         !$omp parallel do schedule(static) private(k,j,i,ii)
+         do k = 1, s%num_fields
+            do j = 2, s%lon2 - 1
+               do i = 2, s%lat2 - 1
+                  do ii = 1, s%inner_vars
+                     s%ws%sub_vars0_r8(ii, i-1, j-1, k) = sub_vars(ii, i, j, k)
+                  end do
                end do
             end do
-            iskip=iskip+s%ijn(n)*k_in
          end do
-      end do
+      end if
 
+      ! 2. Execute selected communication backend
+      if (s%ws%comm_mode >= GSI_COMM_PERSIST_P2P .and. c_associated(s%ws%req_s2g_r8)) then
+         rc = gsi_persist_exec_f(s%ws%req_s2g_r8)
+      else
+         call mpi_alltoallv(s%ws%sub_vars0_r8,s%recvcounts,s%rdispls,s%ws%mpi_type_r8, &
+                            s%ws%work_r8,s%sendcounts,s%sdispls,s%ws%mpi_type_r8,gsi_mpi_comm_world,ierror)
+      end if
+
+      ! 3. Two-Regime Zero-LUT OpenMP Unpack
+      if (s%nlevs_loc > 0) then
+         nthr = omp_get_max_threads()
+         if (s%inner_vars == 1) then
+            if (s%nlevs_loc >= nthr) then
+               !$omp parallel do schedule(static) private(k,n,i,ioff,isp)
+               do k = s%kbegin_loc, s%kend_loc
+                  do n = 1, s%npe
+                     ioff = s%peer_work_off_g(n) + int(k - s%kbegin_loc, i_long) * int(s%ijn(n), i_long)
+                     isp  = int(s%displs_g(n), i_long)
+                     do i = 1, s%ijn(n)
+                        grid_vars(1, s%ltosi(isp + i), s%ltosj(isp + i), k) = s%ws%work_r8(1, ioff + i)
+                     end do
+                  end do
+               end do
+            else
+               !$omp parallel do collapse(2) schedule(static) private(n,k,i,ioff,isp)
+               do n = 1, s%npe
+                  do k = s%kbegin_loc, s%kend_loc
+                     ioff = s%peer_work_off_g(n) + int(k - s%kbegin_loc, i_long) * int(s%ijn(n), i_long)
+                     isp  = int(s%displs_g(n), i_long)
+                     do i = 1, s%ijn(n)
+                        grid_vars(1, s%ltosi(isp + i), s%ltosj(isp + i), k) = s%ws%work_r8(1, ioff + i)
+                     end do
+                  end do
+               end do
+            end if
+         else
+            if (s%nlevs_loc >= nthr) then
+               !$omp parallel do schedule(static) private(k,n,i,ii,ioff,isp)
+               do k = s%kbegin_loc, s%kend_loc
+                  do n = 1, s%npe
+                     ioff = s%peer_work_off_g(n) + int(k - s%kbegin_loc, i_long) * int(s%ijn(n), i_long)
+                     isp  = int(s%displs_g(n), i_long)
+                     do i = 1, s%ijn(n)
+                        do ii = 1, s%inner_vars
+                           grid_vars(ii, s%ltosi(isp + i), s%ltosj(isp + i), k) = s%ws%work_r8(ii, ioff + i)
+                        end do
+                     end do
+                  end do
+               end do
+            else
+               !$omp parallel do collapse(2) schedule(static) private(n,k,i,ii,ioff,isp)
+               do n = 1, s%npe
+                  do k = s%kbegin_loc, s%kend_loc
+                     ioff = s%peer_work_off_g(n) + int(k - s%kbegin_loc, i_long) * int(s%ijn(n), i_long)
+                     isp  = int(s%displs_g(n), i_long)
+                     do i = 1, s%ijn(n)
+                        do ii = 1, s%inner_vars
+                           grid_vars(ii, s%ltosi(isp + i), s%ltosj(isp + i), k) = s%ws%work_r8(ii, ioff + i)
+                        end do
+                     end do
+                  end do
+               end do
+            end if
+         end if
+      end if
    end subroutine general_sub2grid_r_double_rank4
 
    subroutine general_grid2sub_r_double_rank11(s,grid_vars,sub_vars)
-!$$$  subprogram documentation block
-!                .      .    .                                       .
-! subprogram:    general_grid2sub_r_double_rank11  rank-1x1 interface
-!   prgmmr: todling          org: np22                date: 2011-07-26
-!
-! abstract: see general_grid2sub_r_double_rank4
-!
-! program history log:
-!   2010-02-11  parrish, initial documentation
-!   2011-07-26  todling, rank-1 interface
-!
-!   input argument list:
-!     s          - structure variable, contains all necessary information for
-!                    moving this set of subdomain variables sub_vars to
-!                    the corresponding set of full horizontal grid variables.
-!     grid_vars  - input grid values in horizontal slab mode.
-!
-!   output argument list:
-!     sub_vars   - output grid values in vertical subdomain mode.
-!
-! attributes:
-!   language: f90
-!   machine:  ibm RS/6000 SP
-!
-!$$$
       use m_kinds, only: r_single,i_kind
       use m_rerank, only: rerank
       implicit none
@@ -1527,35 +1537,9 @@ end subroutine get_iuse_pe
       sub_vars_r4  => rerank(sub_vars, mold4,(/s%inner_vars,s%lat2,s%lon2,s%num_fields/))
 
       call general_grid2sub_r_double_rank4(s,grid_vars_r4,sub_vars_r4)
-
    end subroutine general_grid2sub_r_double_rank11
 
    subroutine general_grid2sub_r_double_rank41(s,grid_vars,sub_vars)
-!$$$  subprogram documentation block
-!                .      .    .                                       .
-! subprogram:    general_grid2sub_r_double_rank41  rank-4x1 interface
-!   prgmmr: todling          org: np22                date: 2011-07-26
-!
-! abstract: see general_grid2sub_r_double_rank4
-!
-! program history log:
-!   2010-02-11  parrish, initial documentation
-!   2011-07-26  todling, rank-1 interface
-!
-!   input argument list:
-!     s          - structure variable, contains all necessary information for
-!                    moving this set of subdomain variables sub_vars to
-!                    the corresponding set of full horizontal grid variables.
-!     grid_vars  - input grid values in horizontal slab mode.
-!
-!   output argument list:
-!     sub_vars   - output grid values in vertical subdomain mode.
-!
-! attributes:
-!   language: f90
-!   machine:  ibm RS/6000 SP
-!
-!$$$
       use m_rerank, only: rerank
       implicit none
 
@@ -1569,231 +1553,148 @@ end subroutine get_iuse_pe
       sub_vars_r4 => rerank(sub_vars,mold4,(/s%inner_vars,s%lat2,s%lon2,s%num_fields/))
 
       call general_grid2sub_r_double_rank4(s,grid_vars,sub_vars_r4)
-
    end subroutine general_grid2sub_r_double_rank41
 
    subroutine general_grid2sub_r_double_rank4(s,grid_vars,sub_vars)
-!$$$  subprogram documentation block
-!                .      .    .                                       .
-! subprogram:    general_grid2sub_r_double_rank4  convert from subdomains to full horizontal grid
-!   prgmmr: parrish          org: np22                date: 2010-02-11
-!
-! abstract: generalized version of grid2sub--uses only gsi module kinds.
-!              All information needed is contained in the structure variable
-!              "s", instead of various modules.  This allows
-!              for easy adaptation for any collection/ordering of variables
-!              defined on subdomains, which need to be made available on
-!              full horizontal grid for horizontal operations.
-!              The structure variable is specified by subroutine general_sub2grid_setup.
-!              This version works with double precision (8-byte) real variables.
-!              Output sub_vars, the desired arrays on horizontal subdomains, has one 
-!              halo row, for now, which is filled with zero, since for ensemble use,
-!              there is no need for a halo, but is easiest for now to keep it.
-!              A later version will have variable number of halo rows, filled with proper values.
-!
-! program history log:
-!   2010-02-11  parrish, initial documentation
-!   2010-03-02  parrish - remove setting halo to zero in output
-!
-!   input argument list:
-!     s          - structure variable, contains all necessary information for
-!                    moving this set of subdomain variables sub_vars to
-!                    the corresponding set of full horizontal grid variables.
-!     grid_vars  - input grid values in horizontal slab mode.
-!
-!   output argument list:
-!     sub_vars   - output grid values in vertical subdomain mode.
-!
-! attributes:
-!   language: f90
-!   machine:  ibm RS/6000 SP
-!
-!$$$
-      use constants, only: zero
-      use m_mpimod, only: gsi_mpi_comm_world,mpi_real8
+      use m_mpimod, only: gsi_mpi_comm_world
       implicit none
 
-      type(sub2grid_info),intent(in   ) :: s
-      real(r_double), intent(in   )     :: grid_vars(s%inner_vars,s%nlat,s%nlon,s%kbegin_loc:s%kend_alloc)
-      real(r_double),     intent(  out) :: sub_vars(s%inner_vars,s%lat2,s%lon2,s%num_fields)
+      type(sub2grid_info),    intent(in   ) :: s
+      real(r_double),         intent(in   ) :: grid_vars(s%inner_vars,s%nlat,s%nlon,s%kbegin_loc:s%kend_alloc)
+      real(r_double), target, intent(  out) :: sub_vars(s%inner_vars,s%lat2,s%lon2,s%num_fields)
 
-      real(r_double) :: temp(s%inner_vars,s%itotsub*(s%kend_loc-s%kbegin_loc+1))
-      integer(i_kind) iloc,icount,i,ii,k,n,ilat,jlon,ierror
-      integer(i_long) mpi_string
-      integer(i_kind),dimension(s%npe)::iskip
+      integer(i_long) :: ioff, isp
+      integer(i_kind) :: i, j, k, n, ii, nthr, ierror
+      integer(c_int)  :: rc
 
-!     reorganize for eventual distribution to local domains
-      iskip(1)=0
-      do n=2,s%npe
-        iskip(n)=iskip(n-1)+s%ijn_s(n-1)*(s%kend_loc-s%kbegin_loc+1)
-      end do
-!$omp parallel do  schedule(dynamic,1) private(n,k,i,jlon,ii,ilat,iloc,icount)
-      do k=s%kbegin_loc,s%kend_loc
-         icount=0
-         do n=1,s%npe
-            iloc=iskip(n)+(k-s%kbegin_loc)*s%ijn_s(n)
-            do i=1,s%ijn_s(n)
-               iloc=iloc+1
-               icount=icount+1
-               ilat=s%ltosi_s(icount)
-               jlon=s%ltosj_s(icount)
-               do ii=1,s%inner_vars
-                  temp(ii,iloc)=grid_vars(ii,ilat,jlon,k)
+      if (s%num_fields <= 0) return
+      if (.not. c_associated(s%ws%c_work_r8)) call ensure_pinned_r8_(s, .false.)
+
+      ! 1. Two-Regime Zero-LUT OpenMP Pack
+      if (s%nlevs_loc > 0) then
+         nthr = omp_get_max_threads()
+         if (s%inner_vars == 1) then
+            if (s%nlevs_loc >= nthr) then
+               !$omp parallel do schedule(static) private(k,n,i,ioff,isp)
+               do k = s%kbegin_loc, s%kend_loc
+                  do n = 1, s%npe
+                     ioff = s%peer_work_off_s(n) + int(k - s%kbegin_loc, i_long) * int(s%ijn_s(n), i_long)
+                     isp  = int(s%displs_s(n), i_long)
+                     do i = 1, s%ijn_s(n)
+                        s%ws%work_r8(1, ioff + i) = grid_vars(1, s%ltosi_s(isp + i), s%ltosj_s(isp + i), k)
+                     end do
+                  end do
+               end do
+            else
+               !$omp parallel do collapse(2) schedule(static) private(n,k,i,ioff,isp)
+               do n = 1, s%npe
+                  do k = s%kbegin_loc, s%kend_loc
+                     ioff = s%peer_work_off_s(n) + int(k - s%kbegin_loc, i_long) * int(s%ijn_s(n), i_long)
+                     isp  = int(s%displs_s(n), i_long)
+                     do i = 1, s%ijn_s(n)
+                        s%ws%work_r8(1, ioff + i) = grid_vars(1, s%ltosi_s(isp + i), s%ltosj_s(isp + i), k)
+                     end do
+                  end do
+               end do
+            end if
+         else
+            if (s%nlevs_loc >= nthr) then
+               !$omp parallel do schedule(static) private(k,n,i,ii,ioff,isp)
+               do k = s%kbegin_loc, s%kend_loc
+                  do n = 1, s%npe
+                     ioff = s%peer_work_off_s(n) + int(k - s%kbegin_loc, i_long) * int(s%ijn_s(n), i_long)
+                     isp  = int(s%displs_s(n), i_long)
+                     do i = 1, s%ijn_s(n)
+                        do ii = 1, s%inner_vars
+                           s%ws%work_r8(ii, ioff + i) = grid_vars(ii, s%ltosi_s(isp + i), s%ltosj_s(isp + i), k)
+                        end do
+                     end do
+                  end do
+               end do
+            else
+               !$omp parallel do collapse(2) schedule(static) private(n,k,i,ii,ioff,isp)
+               do n = 1, s%npe
+                  do k = s%kbegin_loc, s%kend_loc
+                     ioff = s%peer_work_off_s(n) + int(k - s%kbegin_loc, i_long) * int(s%ijn_s(n), i_long)
+                     isp  = int(s%displs_s(n), i_long)
+                     do i = 1, s%ijn_s(n)
+                        do ii = 1, s%inner_vars
+                           s%ws%work_r8(ii, ioff + i) = grid_vars(ii, s%ltosi_s(isp + i), s%ltosj_s(isp + i), k)
+                        end do
+                     end do
+                  end do
+               end do
+            end if
+         end if
+      end if
+
+      ! 2. Execute selected communication backend
+      if (s%ws%comm_mode >= GSI_COMM_PERSIST_P2P .and. c_associated(s%ws%req_g2s_r8)) then
+         rc = gsi_persist_exec_f(s%ws%req_g2s_r8)
+         if (.not. c_associated(s%ws%bound_g2s_dst_r8, c_loc(sub_vars(1,1,1,1)))) then
+            !$omp parallel do schedule(static) private(k,j,i,ii)
+            do k = 1, s%num_fields
+               do j = 1, s%lon2
+                  do i = 1, s%lat2
+                     do ii = 1, s%inner_vars
+                        sub_vars(ii, i, j, k) = s%ws%g2s_recv_r8(ii, i, j, k)
+                     end do
+                  end do
                end do
             end do
-         end do
-      end do
-
-      call mpi_type_contiguous(s%inner_vars,mpi_real8,mpi_string,ierror)
-      call mpi_type_commit(mpi_string,ierror)
-
-      call mpi_alltoallv(temp,s%sendcounts_s,s%sdispls_s,mpi_string, &
-                        sub_vars,s%recvcounts_s,s%rdispls_s,mpi_string,gsi_mpi_comm_world,ierror)
-      call mpi_type_free(mpi_string,ierror)
-
+         end if
+      else
+         call mpi_alltoallv(s%ws%work_r8,s%sendcounts_s,s%sdispls_s,s%ws%mpi_type_r8, &
+                            sub_vars,s%recvcounts_s,s%rdispls_s,s%ws%mpi_type_r8,gsi_mpi_comm_world,ierror)
+      end if
    end subroutine general_grid2sub_r_double_rank4
 
+   ! =========================================================================
+   ! GATHER2GRID / SCATTER2SUB / SUBE2SUBA / SUBA2SUBE (Preserved Upstream API)
+   ! =========================================================================
+
    subroutine general_gather2grid_r_single_rank11(s,sub_vars,grid_vars,gridpe)
-!$$$  subprogram documentation block
-!                .      .    .                                       .
-! subprogram:    general_gather2grid_r_single_rank11  rank-1x1 interface to general_gather2grid
-!   prgmmr: parrish          org: np22                date: 2012-06-06
-!
-! abstract: see general_gather2grid_r_single_rank3
-!
-! program history log:
-!   2012-06-06  parrish, initial documentation
-!
-!   input argument list:
-!     s          - structure variable, contains all necessary information for
-!                    moving this set of subdomain variables sub_vars to
-!                    the corresponding set of full horizontal grid variables.
-!     sub_vars   - input grid values in vertical subdomain mode (contains one halo row)
-!     gridpe     - processor where output grid resides
-!
-!   output argument list:
-!     grid_vars  - output grid values in horizontal slab mode.
-!
-! attributes:
-!   language: f90
-!   machine:  ibm RS/6000 SP
-!
-!$$$
       use m_rerank, only: rerank
       implicit none
-
       type(sub2grid_info),intent(in   ) :: s
       real(r_single),     intent(in   ) :: sub_vars(:)
-      real(r_single),    intent(inout)  :: grid_vars(:)
+      real(r_single),     intent(inout) :: grid_vars(:)
       integer(i_kind),    intent(in   ) :: gridpe
-
-      real(r_single),pointer,dimension(:,:,:) :: sub_vars_r3=>NULL()
-      real(r_single),pointer,dimension(:,:,:) :: grid_vars_r3=>NULL()
+      real(r_single),pointer,dimension(:,:,:) :: sub_vars_r3=>NULL(), grid_vars_r3=>NULL()
       integer(i_kind) mold3(2,2,2)
 
       sub_vars_r3  => rerank(sub_vars ,mold3,(/s%inner_vars,s%lat2,s%lon2/))
       grid_vars_r3 => rerank(grid_vars,mold3,(/s%inner_vars,s%nlat,s%nlon/))
-
       call general_gather2grid_r_single_rank3(s,sub_vars_r3,grid_vars_r3,gridpe)
-
    end subroutine general_gather2grid_r_single_rank11
 
    subroutine general_gather2grid_r_single_rank13(s,sub_vars,grid_vars,gridpe)
-!$$$  subprogram documentation block
-!                .      .    .                                       .
-! subprogram:    general_gather2grid_r_single_rank13  rank-1x3 interface to general_gather2grid
-!   prgmmr: parrish          org: np22                date: 2012-06-06
-!
-! abstract: see general_gather2grid_r_single_rank3
-!
-! program history log:
-!   2012-06-06  parrish, initial documentation
-!
-! abstract: see general_sub2grid_r_single_rank4
-!
-! program history log:
-!   2010-02-11  parrish, initial documentation
-!   2011-07-26  todling, rank-1 interface
-!
-!   input argument list:
-!     s          - structure variable, contains all necessary information for
-!                    moving this set of subdomain variables sub_vars to
-!                    the corresponding set of full horizontal grid variables.
-!     sub_vars   - input grid values in vertical subdomain mode (contains one halo row)
-!     gridpe     - processor where output grid resides
-!
-!   output argument list:
-!     grid_vars  - output grid values in horizontal slab mode.
-!
-! attributes:
-!   language: f90
-!   machine:  ibm RS/6000 SP
-!
-!$$$
       use m_rerank, only: rerank
       implicit none
-
       type(sub2grid_info),intent(in   ) :: s
       real(r_single),     intent(in   ) :: sub_vars(:)
       real(r_single),     intent(  out) :: grid_vars(:,:,:)
       integer(i_kind),    intent(in   ) :: gridpe
-
       real(r_single),pointer,dimension(:,:,:) :: sub_vars_r3=>NULL()
       integer(i_kind) mold3(2,2,2)
 
-      sub_vars_r3  => rerank(sub_vars,mold3,(/s%inner_vars,s%lat2,s%lon2/))
-
+      sub_vars_r3 => rerank(sub_vars,mold3,(/s%inner_vars,s%lat2,s%lon2/))
       call general_gather2grid_r_single_rank3(s,sub_vars_r3,grid_vars,gridpe)
-
    end subroutine general_gather2grid_r_single_rank13
 
    subroutine general_gather2grid_r_single_rank3(s,sub_vars,grid_vars,gridpe)
-!$$$  subprogram documentation block
-!                .      .    .                                       .
-! subprogram:    general_gather2grid_r_single_rank3  gather subdomains to full horizontal grid
-!   prgmmr: parrish          org: np22                date: 2012-06-06
-!
-! abstract: generalization of subroutine gather_stuff2 that used to be located in bkgvar_rewgt.f90.  
-!              Similar to general_sub2grid, but the difference is that it only works on a single 2d field and
-!              gathers together the subdomains from all processors to a single full 2-d grid on 
-!              user specified processor pe.  All vertical/variable related parts of the structure
-!              variable s are ignored.  This routine is also intended to be a straightforward
-!              replacement for the current messy mpi_allgatherv and associated code used for gathering
-!              subdomain variables to a single processor.
-!
-! program history log:
-!   2012-06-06  parrish, initial documentation
-!
-!   input argument list:
-!     s          - structure variable, contains all necessary information for
-!                    moving this set of subdomain variables sub_vars to
-!                    the corresponding set of full horizontal grid variables.
-!     sub_vars   - input grid values in vertical subdomain mode (contains one halo row)
-!     gridpe     - processor where output grid resides
-!
-!   output argument list:
-!     grid_vars  - output grid values in horizontal slab mode.
-!
-! attributes:
-!   language: f90
-!   machine:  ibm RS/6000 SP
-!
-!$$$
       use m_mpimod, only: gsi_mpi_comm_world,mpi_real4
       implicit none
-
       type(sub2grid_info),intent(in   ) :: s
       real(r_single),     intent(in   ) :: sub_vars(s%inner_vars,s%lat2,s%lon2)
       real(r_single),     intent(  out) :: grid_vars(s%inner_vars,s%nlat,s%nlon)
       integer(i_kind),    intent(in   ) :: gridpe
 
       real(r_single) :: sub_vars0(s%inner_vars,s%lat1,s%lon1)
-      real(r_single) :: work(s%inner_vars,s%itotsub) 
+      real(r_single) :: work(s%inner_vars,s%itotsub)
       integer(i_kind) iloc,iskip,i,i0,ii,j,j0,n,ilat,jlon,ierror,ioffset
-      integer(i_long) mpi_string
-
-
-!    remove halo row
+      integer :: mpi_string
+      logical :: free_type
 
       do j=2,s%lon2-1
          j0=j-1
@@ -1805,18 +1706,24 @@ end subroutine get_iuse_pe
          end do
       end do
 
-      call mpi_type_contiguous(s%inner_vars,mpi_real4,mpi_string,ierror)
-      call mpi_type_commit(mpi_string,ierror)
+      free_type = .true.
+      if (associated(s%ws)) then
+         if (s%ws%mpi_type_r4 /= 0) then
+            mpi_string = s%ws%mpi_type_r4
+            free_type  = .false.
+         end if
+      end if
+      if (free_type) then
+         call mpi_type_contiguous(s%inner_vars,mpi_real4,mpi_string,ierror)
+         call mpi_type_commit(mpi_string,ierror)
+      end if
 
       call mpi_gatherv(sub_vars0,s%ijn(s%mype+1),mpi_string, &
-                        work,s%ijn,s%displs_g,mpi_string,gridpe,gsi_mpi_comm_world,ierror)
+                       work,s%ijn,s%displs_g,mpi_string,gridpe,gsi_mpi_comm_world,ierror)
 
-      call mpi_type_free(mpi_string,ierror)
+      if (free_type) call mpi_type_free(mpi_string,ierror)
 
       if(s%mype==gridpe) then
-
-! Load temp array in desired order
-
          iskip=0
          iloc=0
          do n=1,s%npe
@@ -1831,146 +1738,52 @@ end subroutine get_iuse_pe
             end do
             iskip=iskip+s%ijn(n)
          end do
-
       end if
-
    end subroutine general_gather2grid_r_single_rank3
 
    subroutine general_gather2grid_r_double_rank11(s,sub_vars,grid_vars,gridpe)
-!$$$  subprogram documentation block
-!                .      .    .                                       .
-! subprogram:    general_gather2grid_r_double_rank11 rank-1x1 interface
-!   prgmmr: parrish          org: np22                date: 2012-06-06
-!
-! abstract: see general_gather2grid_r_double_rank3
-!
-! program history log:
-!   2012-06-06  parrish, initial documentation
-!
-!   input argument list:
-!     s          - structure variable, contains all necessary information for
-!                    moving this set of subdomain variables sub_vars to
-!                    the corresponding set of full horizontal grid variables.
-!     sub_vars   - input grid values in vertical subdomain mode
-!     gridpe     - processor where output grid resides
-!
-!   output argument list:
-!     grid_vars  - output grid values in horizontal slab mode.
-!
-! attributes:
-!   language: f90
-!   machine:  ibm RS/6000 SP
-!
-!$$$
       use m_rerank, only: rerank
       implicit none
-
       type(sub2grid_info),intent(in   ) :: s
       real(r_double),     intent(in   ) :: sub_vars(:)
       real(r_double),     intent(inout) :: grid_vars(:)
       integer(i_kind),    intent(in   ) :: gridpe
-
-      real(r_double),pointer,dimension(:,:,:) :: sub_vars_r3=>NULL()
-      real(r_double),pointer,dimension(:,:,:) :: grid_vars_r3=>NULL()
+      real(r_double),pointer,dimension(:,:,:) :: sub_vars_r3=>NULL(), grid_vars_r3=>NULL()
       integer(i_kind) mold3(2,2,2)
 
       sub_vars_r3  => rerank(sub_vars, mold3,(/s%inner_vars,s%lat2,s%lon2/))
       grid_vars_r3 => rerank(grid_vars,mold3,(/s%inner_vars,s%nlat,s%nlon/))
-
       call general_gather2grid_r_double_rank3(s,sub_vars_r3,grid_vars_r3,gridpe)
-
    end subroutine general_gather2grid_r_double_rank11
 
    subroutine general_gather2grid_r_double_rank13(s,sub_vars,grid_vars,gridpe)
-!$$$  subprogram documentation block
-!                .      .    .                                       .
-! subprogram:    general_gather2grid_r_double_rank13 rank-1x3 interface
-!   prgmmr: parrish          org: np22                date: 2012-06-06
-!
-! abstract: see general_gather2grid_r_double_rank3
-!
-! program history log:
-!   2012-06-06  parrish, initial documentation
-!
-!   input argument list:
-!     s          - structure variable, contains all necessary information for
-!                    moving this set of subdomain variables sub_vars to
-!                    the corresponding set of full horizontal grid variables.
-!     sub_vars   - input grid values in vertical subdomain mode
-!     gridpe     - processor where output grid resides
-!
-!   output argument list:
-!     grid_vars  - output grid values in horizontal slab mode.
-!
-! attributes:
-!   language: f90
-!   machine:  ibm RS/6000 SP
-!
-!$$$
       use m_rerank, only: rerank
       implicit none
-
       type(sub2grid_info),intent(in   ) :: s
       real(r_double),     intent(in   ) :: sub_vars(:)
       real(r_double),     intent(  out) :: grid_vars(:,:,:)
       integer(i_kind),    intent(in   ) :: gridpe
-
       real(r_double),pointer,dimension(:,:,:) :: sub_vars_r3=>NULL()
       integer(i_kind) mold3(2,2,2)
 
-      sub_vars_r3  => rerank(sub_vars,mold3,(/s%inner_vars,s%lat2,s%lon2/))
-
+      sub_vars_r3 => rerank(sub_vars,mold3,(/s%inner_vars,s%lat2,s%lon2/))
       call general_gather2grid_r_double_rank3(s,sub_vars_r3,grid_vars,gridpe)
-
    end subroutine general_gather2grid_r_double_rank13
 
    subroutine general_gather2grid_r_double_rank3(s,sub_vars,grid_vars,gridpe)
-!$$$  subprogram documentation block
-!                .      .    .                                       .
-! subprogram:    general_gather2grid_r_double_rank3  gather subdomains to full horizontal grid
-!   prgmmr: parrish          org: np22                date: 2012-06-06
-!
-! abstract: generalization of subroutine gather_stuff2 that used to be located in bkgvar_rewgt.f90.  
-!              Similar to general_sub2grid, but the difference is that it only works on a single 2d field and
-!              gathers together the subdomains from all processors to a single full 2-d grid on 
-!              user specified processor pe.  All vertical/variable related parts of the structure
-!              variable s are ignored.  This routine is also intended to be a straightforward
-!              replacement for the current messy mpi_allgatherv and associated code used for gathering
-!              subdomain variables to a single processor.
-!
-! program history log:
-!   2012-06-06  parrish, initial documentation
-!
-!   input argument list:
-!     s          - structure variable, contains all necessary information for
-!                    moving this set of subdomain variables sub_vars to
-!                    the corresponding set of full horizontal grid variables.
-!     sub_vars   - input grid values in vertical subdomain mode
-!     gridpe     - processor where output grid resides
-!
-!   output argument list:
-!     grid_vars  - output grid values in horizontal slab mode.
-!
-! attributes:
-!   language: f90
-!   machine:  ibm RS/6000 SP
-!
-!$$$
       use m_mpimod, only: gsi_mpi_comm_world,mpi_real8
       implicit none
-
       type(sub2grid_info),intent(in   ) :: s
       real(r_double),     intent(in   ) :: sub_vars(s%inner_vars,s%lat2,s%lon2)
-      real(r_double),    intent(  out)  :: grid_vars(s%inner_vars,s%nlat,s%nlon)
+      real(r_double),     intent(  out) :: grid_vars(s%inner_vars,s%nlat,s%nlon)
       integer(i_kind),    intent(in   ) :: gridpe
 
       real(r_double) :: sub_vars0(s%inner_vars,s%lat1,s%lon1)
-      real(r_double) :: work(s%inner_vars,max(s%iglobal,s%itotsub)) 
-      real(r_double) :: temp(s%inner_vars,max(s%iglobal,s%itotsub)) 
+      real(r_double) :: work(s%inner_vars,max(s%iglobal,s%itotsub))
+      real(r_double) :: temp(s%inner_vars,max(s%iglobal,s%itotsub))
       integer(i_kind) iloc,iskip,i,i0,ii,j,j0,n,ilat,jlon,ierror
-      integer(i_long) mpi_string
-
-!    remove halo row
+      integer :: mpi_string
+      logical :: free_type
 
       do j=2,s%lon2-1
          j0=j-1
@@ -1982,31 +1795,36 @@ end subroutine get_iuse_pe
          end do
       end do
 
-      call mpi_type_contiguous(s%inner_vars,mpi_real8,mpi_string,ierror)
-      call mpi_type_commit(mpi_string,ierror)
+      free_type = .true.
+      if (associated(s%ws)) then
+         if (s%ws%mpi_type_r8 /= 0) then
+            mpi_string = s%ws%mpi_type_r8
+            free_type  = .false.
+         end if
+      end if
+      if (free_type) then
+         call mpi_type_contiguous(s%inner_vars,mpi_real8,mpi_string,ierror)
+         call mpi_type_commit(mpi_string,ierror)
+      end if
 
       call mpi_gatherv(sub_vars0,s%ijn(s%mype+1),mpi_string, &
-                        work,s%ijn,s%displs_g,mpi_string,gridpe,gsi_mpi_comm_world,ierror)
+                       work,s%ijn,s%displs_g,mpi_string,gridpe,gsi_mpi_comm_world,ierror)
 
-      call mpi_type_free(mpi_string,ierror)
-
+      if (free_type) call mpi_type_free(mpi_string,ierror)
 
       if(s%mype==gridpe) then
-
-! Load temp array in desired order
          iskip=0
          iloc=0
          do n=1,s%npe
             do i=1,s%ijn(n)
                iloc=iloc+1
                do ii=1,s%inner_vars
-                temp(ii,iloc)=work(ii,i + iskip)
+                  temp(ii,iloc)=work(ii,i + iskip)
                end do
             end do
             iskip=iskip+s%ijn(n)
          end do
 
-! Transfer array temp to output array grid_vars
          do n=1,s%iglobal
             ilat=s%ltosi(n)
             jlon=s%ltosj(n)
@@ -2014,403 +1832,165 @@ end subroutine get_iuse_pe
                grid_vars(ii,ilat,jlon)=temp(ii,n)
             end do
          end do
-
       end if
-
    end subroutine general_gather2grid_r_double_rank3
 
    subroutine general_scatter2sub_r_single_rank11(s,grid_vars,sub_vars,gridpe)
-!$$$  subprogram documentation block
-!                .      .    .                                       .
-! subprogram:    general_scatter2sub_r_single_rank11  rank 1x1 interface to general_scatter2sub
-!   prgmmr: parrish          org: np22                date: 2012-06-06
-!
-! abstract: see general_scatter2sub_r_single_rank3
-!
-! program history log:
-!   2012-06-06  parrish, initial documentation
-!
-!   input argument list:
-!     s          - structure variable, contains all necessary information for
-!                    moving this set of subdomain variables sub_vars to
-!                    the corresponding set of full horizontal grid variables.
-!     grid_vars  - input grid values in horizontal slab mode.
-!     gridpe     - processor where output grid resides
-!
-!   output argument list:
-!     sub_vars   - output grid values in vertical subdomain mode
-!
-! attributes:
-!   language: f90
-!   machine:  ibm RS/6000 SP
-!
-!$$$
       use m_rerank, only: rerank
       implicit none
-
       type(sub2grid_info),intent(in   ) :: s
-      real(r_single), intent(in   )     :: grid_vars(:)
+      real(r_single),     intent(in   ) :: grid_vars(:)
       real(r_single),     intent(inout) :: sub_vars(:)
-      integer(i_kind),intent(in   )     :: gridpe
-
-      real(r_single),pointer,dimension(:,:,:) :: grid_vars_r3=>NULL()
-      real(r_single),pointer,dimension(:,:,:) :: sub_vars_r3=>NULL()
-      integer(i_kind) mold3(2,2,2)
-
-      grid_vars_r3=> rerank(grid_vars,mold3,(/s%inner_vars,s%nlat,s%nlon/))
-      sub_vars_r3 => rerank(sub_vars, mold3,(/s%inner_vars,s%lat2,s%lon2/))
-
-      call general_scatter2sub_r_single_rank3(s,grid_vars_r3,sub_vars_r3,gridpe)
-
-   end subroutine general_scatter2sub_r_single_rank11
-
-   subroutine general_scatter2sub_r_single_rank31(s,grid_vars,sub_vars,gridpe) 
-!$$$  subprogram documentation block 
-!                .      .    .                                       .  
-! subprogram:    general_scatter2sub_r_single_rank31  rank 3x1 interface to general_scatter2sub
-!   prgmmr: parrish          org: np22                date: 2012-06-06
-!
-! abstract: see general_scatter2sub_r_single_rank3
-!
-! program history log:
-!   2012-06-06  parrish, initial documentation
-!
-!   input argument list:
-!     s          - structure variable, contains all necessary information for
-!                    moving this set of subdomain variables sub_vars to
-!                    the corresponding set of full horizontal grid variables.
-!     grid_vars  - input grid values in horizontal slab mode.
-!     gridpe     - processor where output grid resides
-!
-!   output argument list:
-!     sub_vars   - output grid values in vertical subdomain mode
-!
-! attributes:
-!   language: f90
-!   machine:  ibm RS/6000 SP
-!
-!$$$
-      use m_rerank, only: rerank
-      implicit none
-
-      type(sub2grid_info),intent(in   ) :: s
-      real(r_single), intent(in   )     :: grid_vars(s%inner_vars,s%nlat,s%nlon)
-      real(r_single),     intent(inout) :: sub_vars(:)
-      integer(i_kind),intent(in   )     :: gridpe
-
-      real(r_single),pointer,dimension(:,:,:) :: sub_vars_r3=>NULL()
-      integer(i_kind) mold3(2,2,2)
-
-      sub_vars_r3 => rerank(sub_vars,mold3,(/s%inner_vars,s%lat2,s%lon2/))
-
-      call general_scatter2sub_r_single_rank3(s,grid_vars,sub_vars_r3,gridpe)
-
-   end subroutine general_scatter2sub_r_single_rank31
-
-   subroutine general_scatter2sub_r_single_rank3(s,grid_vars,sub_vars,gridpe)
-!$$$  subprogram documentation block
-!                .      .    .                                       .
-! subprogram:    general_scatter2sub_r_single_rank3  scatter one full horizontal grid to subdomains.
-!   prgmmr: parrish          org: np22                date: 2012-06-06
-!
-! abstract: generalization of subroutine scatter_stuff2 that used to be located in bkgvar_rewgt.f90.  
-!              Similar to general_grid2sub, but the difference is that it only works on a single 2d field and
-!              scatters it to the subdomains on all processors from the user specified processor where the
-!              2d field resides.  All vertical/variable related parts of the structure
-!              variable s are ignored.  This routine is also intended to be a straightforward
-!              replacement for the current messy mpi_allscatterv and associated code used for scattering
-!              a 2-d field from a single processor to subdomains.
-!
-! program history log:
-!   2012-06-06  parrish, initial documentation
-!
-!   input argument list:
-!     s          - structure variable, contains all necessary information for
-!                    moving this set of subdomain variables sub_vars to
-!                    the corresponding set of full horizontal grid variables.
-!     grid_vars  - input grid values in horizontal slab mode.
-!     gridpe     - processor where output grid resides
-!
-!   output argument list:
-!     sub_vars   - output grid values in vertical subdomain mode
-!
-! attributes:
-!   language: f90
-!   machine:  ibm RS/6000 SP
-!
-!$$$
-      use constants, only: zero
-      use m_mpimod, only: gsi_mpi_comm_world,mpi_real4
-      implicit none
-
-      type(sub2grid_info),intent(in   ) :: s
-      real(r_single), intent(in   )     :: grid_vars(s%inner_vars,s%nlat,s%nlon)
-      real(r_single),     intent(  out) :: sub_vars(s%inner_vars,s%lat2,s%lon2)
-      integer(i_kind),intent(in   )     :: gridpe
-
-      real(r_single) :: temp(s%inner_vars,s%itotsub)
-      integer(i_kind) ii,n,ilat,jlon,ierror
-      integer(i_long) mpi_string
-
-!     reorganize for eventual distribution to local domains
-
-      if(s%mype==gridpe) then
-
-         do n=1,s%itotsub
-            ilat=s%ltosi_s(n) ; jlon=s%ltosj_s(n)
-            do ii=1,s%inner_vars
-               temp(ii,n)=grid_vars(ii,ilat,jlon)
-            end do
-         end do
-
-      end if
-
-      call mpi_type_contiguous(s%inner_vars,mpi_real4,mpi_string,ierror)
-      call mpi_type_commit(mpi_string,ierror)
-
-      call mpi_scatterv(temp,s%ijn_s,s%displs_s,mpi_string, &
-                        sub_vars,s%ijn_s(s%mype+1),mpi_string,gridpe,gsi_mpi_comm_world,ierror)
-      call mpi_type_free(mpi_string,ierror)
-
-   end subroutine general_scatter2sub_r_single_rank3
-
-   subroutine general_scatter2sub_r_double_rank11(s,grid_vars,sub_vars,gridpe)
-!$$$  subprogram documentation block
-!                .      .    .                                       .
-! subprogram:    general_scatter2sub_r_double_rank11  rank 1x1 interface to general_scatter2sub
-!   prgmmr: parrish          org: np22                date: 2012-06-06
-!
-! abstract: see general_scatter2sub_r_double_rank3
-!
-! program history log:
-!   2012-06-06  parrish, initial documentation
-!
-!   input argument list:
-!     s          - structure variable, contains all necessary information for
-!                    moving this set of subdomain variables sub_vars to
-!                    the corresponding set of full horizontal grid variables.
-!     grid_vars  - input grid values in horizontal slab mode.
-!     gridpe     - processor where output grid resides
-!
-!   output argument list:
-!     sub_vars   - output grid values in vertical subdomain mode.
-!
-! attributes:
-!   language: f90
-!   machine:  ibm RS/6000 SP
-!
-!$$$
-      use m_rerank, only: rerank
-      implicit none
-
-      type(sub2grid_info),intent(in   ) :: s
-      real(r_double),     intent(in   ) :: grid_vars(:)
-      real(r_double),     intent(inout) :: sub_vars(:)
-      integer(i_kind),intent(in   )     :: gridpe
-
-      real(r_double),pointer,dimension(:,:,:) :: grid_vars_r3=>NULL()
-      real(r_double),pointer,dimension(:,:,:) :: sub_vars_r3=>NULL()
+      integer(i_kind),    intent(in   ) :: gridpe
+      real(r_single),pointer,dimension(:,:,:) :: grid_vars_r3=>NULL(), sub_vars_r3=>NULL()
       integer(i_kind) mold3(2,2,2)
 
       grid_vars_r3 => rerank(grid_vars,mold3,(/s%inner_vars,s%nlat,s%nlon/))
       sub_vars_r3  => rerank(sub_vars, mold3,(/s%inner_vars,s%lat2,s%lon2/))
+      call general_scatter2sub_r_single_rank3(s,grid_vars_r3,sub_vars_r3,gridpe)
+   end subroutine general_scatter2sub_r_single_rank11
 
-      call general_scatter2sub_r_double_rank3(s,grid_vars_r3,sub_vars_r3,gridpe)
-
-   end subroutine general_scatter2sub_r_double_rank11
-
-   subroutine general_scatter2sub_r_double_rank31(s,grid_vars,sub_vars,gridpe)
-!$$$  subprogram documentation block
-!                .      .    .                                       .
-! subprogram:    general_scatter2sub_r_double_rank31  rank 3x1 interface to general_scatter2sub
-!   prgmmr: parrish          org: np22                date: 2012-06-06
-!
-! abstract: see general_scatter2sub_r_single_rank3
-!
-! program history log:
-!   2012-06-06  parrish, initial documentation
-!
-!   input argument list:
-!     s          - structure variable, contains all necessary information for
-!                    moving this set of subdomain variables sub_vars to
-!                    the corresponding set of full horizontal grid variables.
-!     grid_vars  - input grid values in horizontal slab mode.
-!     gridpe     - processor where output grid resides
-!
-!   output argument list:
-!     sub_vars   - output grid values in vertical subdomain mode.
-!
-! attributes:
-!   language: f90
-!   machine:  ibm RS/6000 SP
-!
-!$$$
+   subroutine general_scatter2sub_r_single_rank31(s,grid_vars,sub_vars,gridpe)
       use m_rerank, only: rerank
       implicit none
-
       type(sub2grid_info),intent(in   ) :: s
-      real(r_double),     intent(in   ) :: grid_vars(s%inner_vars,s%nlat,s%nlon)
-      real(r_double),     intent(inout) :: sub_vars(:)
+      real(r_single),     intent(in   ) :: grid_vars(s%inner_vars,s%nlat,s%nlon)
+      real(r_single),     intent(inout) :: sub_vars(:)
       integer(i_kind),    intent(in   ) :: gridpe
-
-      real(r_double),pointer,dimension(:,:,:) :: sub_vars_r3=>NULL()
+      real(r_single),pointer,dimension(:,:,:) :: sub_vars_r3=>NULL()
       integer(i_kind) mold3(2,2,2)
 
       sub_vars_r3 => rerank(sub_vars,mold3,(/s%inner_vars,s%lat2,s%lon2/))
+      call general_scatter2sub_r_single_rank3(s,grid_vars,sub_vars_r3,gridpe)
+   end subroutine general_scatter2sub_r_single_rank31
 
-      call general_scatter2sub_r_double_rank3(s,grid_vars,sub_vars_r3,gridpe)
-
-   end subroutine general_scatter2sub_r_double_rank31
-
-   subroutine general_scatter2sub_r_double_rank3(s,grid_vars,sub_vars,gridpe)
-!$$$  subprogram documentation block
-!                .      .    .                                       .
-! subprogram:    general_scatter2sub_r_double_rank3  scatter one full horizontal grid to subdomains.
-!   prgmmr: parrish          org: np22                date: 2012-06-06
-!
-! abstract: generalization of subroutine scatter_stuff2 that used to be located in bkgvar_rewgt.f90.  
-!              Similar to general_grid2sub, but the difference is that it only works on a single 2d field and
-!              scatters it to the subdomains on all processors from the user specified processor where the
-!              2d field resides.  All vertical/variable related parts of the structure
-!              variable s are ignored.  This routine is also intended to be a straightforward
-!              replacement for the current messy mpi_allscatterv and associated code used for scattering
-!              a 2-d field from a single processor to subdomains.
-!
-! program history log:
-!   2012-06-06  parrish, initial documentation
-!
-!   input argument list:
-!     s          - structure variable, contains all necessary information for
-!                    moving this set of subdomain variables sub_vars to
-!                    the corresponding set of full horizontal grid variables.
-!     grid_vars  - input grid values in horizontal slab mode.
-!     gridpe     - processor where output grid resides
-!
-!   output argument list:
-!     sub_vars   - output grid values in vertical subdomain mode.
-!
-! attributes:
-!   language: f90
-!   machine:  ibm RS/6000 SP
-!
-!$$$
-      use constants, only: zero
-      use m_mpimod, only: gsi_mpi_comm_world,mpi_real8
+   subroutine general_scatter2sub_r_single_rank3(s,grid_vars,sub_vars,gridpe)
+      use m_mpimod, only: gsi_mpi_comm_world,mpi_real4
       implicit none
-
       type(sub2grid_info),intent(in   ) :: s
-      real(r_double), intent(in   )     :: grid_vars(s%inner_vars,s%nlat,s%nlon)
-      real(r_double),     intent(  out) :: sub_vars(s%inner_vars,s%lat2,s%lon2)
-      integer(i_kind),intent(in   )     :: gridpe
+      real(r_single),     intent(in   ) :: grid_vars(s%inner_vars,s%nlat,s%nlon)
+      real(r_single),     intent(  out) :: sub_vars(s%inner_vars,s%lat2,s%lon2)
+      integer(i_kind),    intent(in   ) :: gridpe
 
-      real(r_double) :: temp(s%inner_vars,s%itotsub)
+      real(r_single) :: temp(s%inner_vars,s%itotsub)
       integer(i_kind) ii,n,ilat,jlon,ierror
-      integer(i_long) mpi_string
-
-!     reorganize for eventual distribution to local domains
+      integer :: mpi_string
+      logical :: free_type
 
       if(s%mype==gridpe) then
-
          do n=1,s%itotsub
             ilat=s%ltosi_s(n) ; jlon=s%ltosj_s(n)
             do ii=1,s%inner_vars
                temp(ii,n)=grid_vars(ii,ilat,jlon)
             end do
          end do
-
       end if
 
-      call mpi_type_contiguous(s%inner_vars,mpi_real8,mpi_string,ierror)
-      call mpi_type_commit(mpi_string,ierror)
+      free_type = .true.
+      if (associated(s%ws)) then
+         if (s%ws%mpi_type_r4 /= 0) then
+            mpi_string = s%ws%mpi_type_r4
+            free_type  = .false.
+         end if
+      end if
+      if (free_type) then
+         call mpi_type_contiguous(s%inner_vars,mpi_real4,mpi_string,ierror)
+         call mpi_type_commit(mpi_string,ierror)
+      end if
 
       call mpi_scatterv(temp,s%ijn_s,s%displs_s,mpi_string, &
                         sub_vars,s%ijn_s(s%mype+1),mpi_string,gridpe,gsi_mpi_comm_world,ierror)
-      call mpi_type_free(mpi_string,ierror)
+      if (free_type) call mpi_type_free(mpi_string,ierror)
+   end subroutine general_scatter2sub_r_single_rank3
 
+   subroutine general_scatter2sub_r_double_rank11(s,grid_vars,sub_vars,gridpe)
+      use m_rerank, only: rerank
+      implicit none
+      type(sub2grid_info),intent(in   ) :: s
+      real(r_double),     intent(in   ) :: grid_vars(:)
+      real(r_double),     intent(inout) :: sub_vars(:)
+      integer(i_kind),    intent(in   ) :: gridpe
+      real(r_double),pointer,dimension(:,:,:) :: grid_vars_r3=>NULL(), sub_vars_r3=>NULL()
+      integer(i_kind) mold3(2,2,2)
+
+      grid_vars_r3 => rerank(grid_vars,mold3,(/s%inner_vars,s%nlat,s%nlon/))
+      sub_vars_r3  => rerank(sub_vars, mold3,(/s%inner_vars,s%lat2,s%lon2/))
+      call general_scatter2sub_r_double_rank3(s,grid_vars_r3,sub_vars_r3,gridpe)
+   end subroutine general_scatter2sub_r_double_rank11
+
+   subroutine general_scatter2sub_r_double_rank31(s,grid_vars,sub_vars,gridpe)
+      use m_rerank, only: rerank
+      implicit none
+      type(sub2grid_info),intent(in   ) :: s
+      real(r_double),     intent(in   ) :: grid_vars(s%inner_vars,s%nlat,s%nlon)
+      real(r_double),     intent(inout) :: sub_vars(:)
+      integer(i_kind),    intent(in   ) :: gridpe
+      real(r_double),pointer,dimension(:,:,:) :: sub_vars_r3=>NULL()
+      integer(i_kind) mold3(2,2,2)
+
+      sub_vars_r3 => rerank(sub_vars,mold3,(/s%inner_vars,s%lat2,s%lon2/))
+      call general_scatter2sub_r_double_rank3(s,grid_vars,sub_vars_r3,gridpe)
+   end subroutine general_scatter2sub_r_double_rank31
+
+   subroutine general_scatter2sub_r_double_rank3(s,grid_vars,sub_vars,gridpe)
+      use m_mpimod, only: gsi_mpi_comm_world,mpi_real8
+      implicit none
+      type(sub2grid_info),intent(in   ) :: s
+      real(r_double),     intent(in   ) :: grid_vars(s%inner_vars,s%nlat,s%nlon)
+      real(r_double),     intent(  out) :: sub_vars(s%inner_vars,s%lat2,s%lon2)
+      integer(i_kind),    intent(in   ) :: gridpe
+
+      real(r_double) :: temp(s%inner_vars,s%itotsub)
+      integer(i_kind) ii,n,ilat,jlon,ierror
+      integer :: mpi_string
+      logical :: free_type
+
+      if(s%mype==gridpe) then
+         do n=1,s%itotsub
+            ilat=s%ltosi_s(n) ; jlon=s%ltosj_s(n)
+            do ii=1,s%inner_vars
+               temp(ii,n)=grid_vars(ii,ilat,jlon)
+            end do
+         end do
+      end if
+
+      free_type = .true.
+      if (associated(s%ws)) then
+         if (s%ws%mpi_type_r8 /= 0) then
+            mpi_string = s%ws%mpi_type_r8
+            free_type  = .false.
+         end if
+      end if
+      if (free_type) then
+         call mpi_type_contiguous(s%inner_vars,mpi_real8,mpi_string,ierror)
+         call mpi_type_commit(mpi_string,ierror)
+      end if
+
+      call mpi_scatterv(temp,s%ijn_s,s%displs_s,mpi_string, &
+                        sub_vars,s%ijn_s(s%mype+1),mpi_string,gridpe,gsi_mpi_comm_world,ierror)
+      if (free_type) call mpi_type_free(mpi_string,ierror)
    end subroutine general_scatter2sub_r_double_rank3
 
    subroutine general_sube2suba_r_single_rank1(se,sa,p_e2a,sube_vars,suba_vars,regional)
-!$$$  subprogram documentation block
-!                .      .    .                                       .
-! subprogram:    general_sube2suba_r_single_rank1  rank-1 inerface
-!   prgmmr: todling          org: np22                date: 2011-07-26
-!
-! abstract: see general_sube2suba_r_single_rank4
-!
-! program history log:
-!   2010-02-27  parrish, initial documentation
-!   2011-07-26  todling, rank-1 interface
-!
-!   input argument list:
-!     se         - ensemble grid structure variable
-!     sa         - analysis grid structure variable
-!     p_e2a      - interpolation from ensemble to grid to analysis grid structure variable
-!     sube_vars  - input ensemble grid values in ensemble subdomain mode (as defined by se)
-!     regional   - true for regional grids--this code currently works only with global grids
-!                     need to fix this.
-!
-!   output argument list:
-!     suba_vars  - output analysis grid values in analysis subdomain mode (as defined by sa)
-!
-! attributes:
-!   language: f90
-!   machine:  ibm RS/6000 SP
-!
-!$$$
       use egrid2agrid_mod, only: g_egrid2agrid,egrid2agrid_parm
       use m_rerank, only: rerank
       implicit none
-
       type(sub2grid_info),   intent(in   ) :: se,sa
       type(egrid2agrid_parm),intent(in   ) :: p_e2a
       real(r_single),        intent(in   ) :: sube_vars(:)
       real(r_single),        intent(inout) :: suba_vars(:)
       logical,               intent(in   ) :: regional
-
-      real(r_single),pointer,dimension(:,:,:,:) :: sube_vars_r4=>NULL()
-      real(r_single),pointer,dimension(:,:,:,:) :: suba_vars_r4=>NULL()
+      real(r_single),pointer,dimension(:,:,:,:) :: sube_vars_r4=>NULL(), suba_vars_r4=>NULL()
       integer(i_kind) mold4(2,2,2,2)
 
       sube_vars_r4 => rerank(sube_vars,mold4,(/se%inner_vars,se%lat2,se%lon2,se%num_fields/))
       suba_vars_r4 => rerank(suba_vars,mold4,(/sa%inner_vars,sa%lat2,sa%lon2,sa%num_fields/))
-
       call general_sube2suba_r_single_rank4(se,sa,p_e2a,sube_vars_r4,suba_vars_r4,regional)
-
    end subroutine general_sube2suba_r_single_rank1
 
    subroutine general_sube2suba_r_single_rank4(se,sa,p_e2a,sube_vars,suba_vars,regional)
-!$$$  subprogram documentation block
-!                .      .    .                                       .
-! subprogram:    general_sube2suba_r_single_rank4  interpolate ens grid to anl grid
-!   prgmmr: parrish          org: np22                date: 2010-02-27
-!
-! abstract: interpolate ensemble grid variables to analysis grid variables,
-!              where input and output are in the respective subdomains as defined
-!              by the structure variables se and sa.
-!
-! program history log:
-!   2010-02-27  parrish, initial documentation
-!
-!   input argument list:
-!     se         - ensemble grid structure variable
-!     sa         - analysis grid structure variable
-!     p_e2a      - interpolation from ensemble to grid to analysis grid structure variable
-!     sube_vars  - input ensemble grid values in ensemble subdomain mode (as defined by se)
-!     regional   - true for regional grids--this code currently works only with global grids
-!                     need to fix this.
-!
-!   output argument list:
-!     suba_vars  - output analysis grid values in analysis subdomain mode (as defined by sa)
-!
-! attributes:
-!   language: f90
-!   machine:  ibm RS/6000 SP
-!
-!$$$
       use egrid2agrid_mod, only: g_egrid2agrid,egrid2agrid_parm
-      use m_mpimod, only: gsi_mpi_comm_world,mpi_real8
       implicit none
-
       type(sub2grid_info),   intent(in   ) :: se,sa
       type(egrid2agrid_parm),intent(in   ) :: p_e2a
       real(r_single),        intent(in   ) :: sube_vars(se%inner_vars,se%lat2,se%lon2,se%num_fields)
@@ -2431,99 +2011,35 @@ end subroutine get_iuse_pe
          stop
       else
          do k=se%kbegin_loc,se%kend_loc
-           vectorx(k)=se%vector(k)
+            vectorx(k)=se%vector(k)
          end do
          call g_egrid2agrid(p_e2a,gride_vars,grida_vars,se%kbegin_loc,se%kend_loc,vectorx)
       end if
       deallocate(gride_vars,vectorx)
       call general_grid2sub_r_single_rank4(sa,grida_vars,suba_vars)
       deallocate(grida_vars)
-
    end subroutine general_sube2suba_r_single_rank4
 
    subroutine general_sube2suba_r_double_rank1(se,sa,p_e2a,sube_vars,suba_vars,regional)
-!$$$  subprogram documentation block
-!                .      .    .                                       .
-! subprogram:    general_sube2suba_r_double_rank1  rank-1 interface
-!   prgmmr: todling          org: np22                date: 2011-07-26
-!
-! abstract: see general_sube2suba_r_double_rank4
-!
-! program history log:
-!   2010-02-27  parrish, initial documentation
-!   2011-07-26  todling, rank-1 interface
-!
-!   input argument list:
-!     se         - ensemble grid structure variable
-!     sa         - analysis grid structure variable
-!     p_e2a      - interpolation from ensemble to grid to analysis grid structure variable
-!     sube_vars  - input ensemble grid values in ensemble subdomain mode (as defined by se)
-!     regional   - true for regional grids--this code currently works only with global grids
-!                     need to fix this.
-!
-!   output argument list:
-!     suba_vars  - output analysis grid values in analysis subdomain mode (as defined by sa)
-!
-! attributes:
-!   language: f90
-!   machine:  ibm RS/6000 SP
-!
-!$$$
       use egrid2agrid_mod, only: g_egrid2agrid,egrid2agrid_parm
       use m_rerank, only: rerank
       implicit none
-
       type(sub2grid_info),   intent(in   ) :: se,sa
       type(egrid2agrid_parm),intent(in   ) :: p_e2a
       real(r_double),        intent(in   ) :: sube_vars(:)
       real(r_double),        intent(inout) :: suba_vars(:)
       logical,               intent(in   ) :: regional
-
-      real(r_double),pointer,dimension(:,:,:,:) :: sube_vars_r4=>NULL()
-      real(r_double),pointer,dimension(:,:,:,:) :: suba_vars_r4=>NULL()
+      real(r_double),pointer,dimension(:,:,:,:) :: sube_vars_r4=>NULL(), suba_vars_r4=>NULL()
       integer(i_kind) mold4(2,2,2,2)
 
       sube_vars_r4 => rerank(sube_vars,mold4,(/se%inner_vars,se%lat2,se%lon2,se%num_fields/))
       suba_vars_r4 => rerank(suba_vars,mold4,(/sa%inner_vars,sa%lat2,sa%lon2,sa%num_fields/))
-
       call general_sube2suba_r_double_rank4(se,sa,p_e2a,sube_vars_r4,suba_vars_r4,regional)
-
    end subroutine general_sube2suba_r_double_rank1
 
    subroutine general_sube2suba_r_double_rank4(se,sa,p_e2a,sube_vars,suba_vars,regional)
-!$$$  subprogram documentation block
-!                .      .    .                                       .
-! subprogram:    general_sube2suba_r_double_rank4  interpolate ens grid to anl grid
-!   prgmmr: parrish          org: np22                date: 2010-02-27
-!
-! abstract: interpolate ensemble grid variables to analysis grid variables,
-!              where input and output are in the respective subdomains as defined
-!              by the structure variables se and sa.
-!
-! program history log:
-!   2010-02-27  parrish, initial documentation
-!   2012-02-08  parrish - add code for regional dual-res application.
-!
-!   input argument list:
-!     se         - ensemble grid structure variable
-!     sa         - analysis grid structure variable
-!     p_e2a      - interpolation from ensemble to grid to analysis grid structure variable
-!     sube_vars  - input ensemble grid values in ensemble subdomain mode (as defined by se)
-!     regional   - true for regional grids--this code currently works only with global grids
-!                     need to fix this.
-!
-!   output argument list:
-!     suba_vars  - output analysis grid values in analysis subdomain mode (as defined by sa)
-!
-! attributes:
-!   language: f90
-!   machine:  ibm RS/6000 SP
-!
-!$$$
       use egrid2agrid_mod, only: egrid2agrid,g_egrid2agrid,egrid2agrid_parm
-      use m_mpimod, only: gsi_mpi_comm_world,mpi_real8
       implicit none
-
       type(sub2grid_info),   intent(in   ) :: se,sa
       type(egrid2agrid_parm),intent(in   ) :: p_e2a
       real(r_double),        intent(in   ) :: sube_vars(se%inner_vars,se%lat2,se%lon2,se%num_fields)
@@ -2542,97 +2058,35 @@ end subroutine get_iuse_pe
          call egrid2agrid(p_e2a,gride_vars,grida_vars,se%kbegin_loc,se%kend_loc)
       else
          do k=se%kbegin_loc,se%kend_loc
-           vectorx(k)=se%vector(k)
+            vectorx(k)=se%vector(k)
          end do
          call g_egrid2agrid(p_e2a,gride_vars,grida_vars,se%kbegin_loc,se%kend_loc,vectorx)
       end if
       deallocate(gride_vars,vectorx)
       call general_grid2sub_r_double_rank4(sa,grida_vars,suba_vars)
       deallocate(grida_vars)
-
    end subroutine general_sube2suba_r_double_rank4
 
    subroutine general_sube2suba_r_single_rank1_ad(se,sa,p_e2a,sube_vars,suba_vars,regional)
-!$$$  subprogram documentation block
-!                .      .    .                                       .
-! subprogram:    general_sube2suba_r_single_rank1_ad  rank-1 interface
-!   prgmmr: todling          org: np22                date: 2011-07-26
-!
-! abstract: see general_sube2suba_r_single_rank4_ad
-!
-! program history log:
-!   2010-02-28  parrish, initial documentation
-!   2011-07-26  todling, rank-1 interface
-!
-!   input argument list:
-!     se         - ensemble grid structure variable
-!     sa         - analysis grid structure variable
-!     p_e2a      - interpolation from ensemble to grid to analysis grid structure variable
-!     sube_vars  - input ensemble grid values in ensemble subdomain mode (as defined by se)
-!     regional   - true for regional grids--this code currently works only with global grids
-!                     need to fix this.
-!
-!   output argument list:
-!     suba_vars  - output analysis grid values in analysis subdomain mode (as defined by sa)
-!
-! attributes:
-!   language: f90
-!   machine:  ibm RS/6000 SP
-!
-!$$$
       use egrid2agrid_mod, only: g_egrid2agrid_ad,egrid2agrid_parm
       use m_rerank, only: rerank
       implicit none
-
       type(sub2grid_info),   intent(in   ) :: se,sa
       type(egrid2agrid_parm),intent(in   ) :: p_e2a
       real(r_single),        intent(inout) :: sube_vars(:)
       real(r_single),        intent(in   ) :: suba_vars(:)
       logical,               intent(in   ) :: regional
-
-      real(r_single),pointer,dimension(:,:,:,:) :: sube_vars_r4=>NULL()
-      real(r_single),pointer,dimension(:,:,:,:) :: suba_vars_r4=>NULL()
+      real(r_single),pointer,dimension(:,:,:,:) :: sube_vars_r4=>NULL(), suba_vars_r4=>NULL()
       integer(i_kind) mold4(2,2,2,2)
 
       sube_vars_r4 => rerank(sube_vars,mold4,(/se%inner_vars,se%lat2,se%lon2,se%num_fields/))
       suba_vars_r4 => rerank(suba_vars,mold4,(/sa%inner_vars,sa%lat2,sa%lon2,sa%num_fields/))
-
       call general_sube2suba_r_single_rank4_ad(se,sa,p_e2a,sube_vars_r4,suba_vars_r4,regional)
-
    end subroutine general_sube2suba_r_single_rank1_ad
 
    subroutine general_sube2suba_r_single_rank4_ad(se,sa,p_e2a,sube_vars,suba_vars,regional)
-!$$$  subprogram documentation block
-!                .      .    .                                       .
-! subprogram:    general_sube2suba_r_single_rank4_ad  adjoint of interpolate ens grid to anl grid
-!   prgmmr: parrish          org: np22                date: 2010-02-28
-!
-! abstract: adjoint of general_sube2suba_r_double.
-!
-! program history log:
-!   2010-02-28  parrish, initial documentation
-!   2012-02-08  parrish - add code for regional dual-res application.
-!
-!   input argument list:
-!     se         - ensemble grid structure variable
-!     sa         - analysis grid structure variable
-!     p_e2a      - interpolation from ensemble to grid to analysis grid structure variable
-!     sube_vars  - input ensemble grid values in ensemble subdomain mode (as defined by se)
-!     regional   - true for regional grids--this code currently works only with global grids
-!                     need to fix this.
-!
-!   output argument list:
-!     suba_vars  - output analysis grid values in analysis subdomain mode (as defined by sa)
-!
-! attributes:
-!   language: f90
-!   machine:  ibm RS/6000 SP
-!
-!$$$
       use egrid2agrid_mod, only: egrid2agrid_ad,g_egrid2agrid_ad,egrid2agrid_parm
-      use m_mpimod, only: gsi_mpi_comm_world,mpi_real8
       implicit none
-
       type(sub2grid_info),   intent(in   ) :: se,sa
       type(egrid2agrid_parm),intent(in   ) :: p_e2a
       real(r_single),        intent(  out) :: sube_vars(se%inner_vars,se%lat2,se%lon2,se%num_fields)
@@ -2651,97 +2105,35 @@ end subroutine get_iuse_pe
          call egrid2agrid_ad(p_e2a,gride_vars,grida_vars,se%kbegin_loc,se%kend_loc)
       else
          do k=se%kbegin_loc,se%kend_loc
-           vectorx(k)=se%vector(k)
+            vectorx(k)=se%vector(k)
          end do
          call g_egrid2agrid_ad(p_e2a,gride_vars,grida_vars,se%kbegin_loc,se%kend_loc,vectorx)
       end if
       deallocate(grida_vars,vectorx)
       call general_grid2sub_r_single_rank4(se,gride_vars,sube_vars)
       deallocate(gride_vars)
-
    end subroutine general_sube2suba_r_single_rank4_ad
 
    subroutine general_sube2suba_r_double_rank1_ad(se,sa,p_e2a,sube_vars,suba_vars,regional)
-!$$$  subprogram documentation block
-!                .      .    .                                       .
-! subprogram:    general_sube2suba_r_double_rank1_ad  rank-1 interface
-!   prgmmr: todling          org: np22                date: 2011-07-26
-!
-! abstract: see general_sube2suba_r_double_rank4_ad
-!
-! program history log:
-!   2010-02-28  parrish, initial documentation
-!   2011-07-26  todling, rank-1 interface
-!
-!   input argument list:
-!     se         - ensemble grid structure variable
-!     sa         - analysis grid structure variable
-!     p_e2a      - interpolation from ensemble to grid to analysis grid structure variable
-!     sube_vars  - input ensemble grid values in ensemble subdomain mode (as defined by se)
-!     regional   - true for regional grids--this code currently works only with global grids
-!                     need to fix this.
-!
-!   output argument list:
-!     suba_vars  - output analysis grid values in analysis subdomain mode (as defined by sa)
-!
-! attributes:
-!   language: f90
-!   machine:  ibm RS/6000 SP
-!
-!$$$
       use egrid2agrid_mod, only: g_egrid2agrid_ad,egrid2agrid_parm
       use m_rerank, only: rerank
       implicit none
-
       type(sub2grid_info),   intent(in   ) :: se,sa
       type(egrid2agrid_parm),intent(in   ) :: p_e2a
       real(r_double),        intent(inout) :: sube_vars(:)
       real(r_double),        intent(in   ) :: suba_vars(:)
       logical,               intent(in   ) :: regional
-
-      real(r_double),pointer,dimension(:,:,:,:) :: sube_vars_r4=>NULL()
-      real(r_double),pointer,dimension(:,:,:,:) :: suba_vars_r4=>NULL()
+      real(r_double),pointer,dimension(:,:,:,:) :: sube_vars_r4=>NULL(), suba_vars_r4=>NULL()
       integer(i_kind) mold4(2,2,2,2)
 
       sube_vars_r4 => rerank(sube_vars,mold4,(/se%inner_vars,se%lat2,se%lon2,se%num_fields/))
       suba_vars_r4 => rerank(suba_vars,mold4,(/sa%inner_vars,sa%lat2,sa%lon2,sa%num_fields/))
-
       call general_sube2suba_r_double_rank4_ad(se,sa,p_e2a,sube_vars_r4,suba_vars_r4,regional)
-
    end subroutine general_sube2suba_r_double_rank1_ad
 
    subroutine general_sube2suba_r_double_rank4_ad(se,sa,p_e2a,sube_vars,suba_vars,regional)
-!$$$  subprogram documentation block
-!                .      .    .                                       .
-! subprogram:    general_sube2suba_r_double_rank4_ad  adjoint of interpolate ens grid to anl grid
-!   prgmmr: parrish          org: np22                date: 2010-02-28
-!
-! abstract: adjoint of general_sube2suba_r_double.
-!
-! program history log:
-!   2010-02-28  parrish, initial documentation
-!   2012-02-08  parrish - add code for regional dual-res application.
-!
-!   input argument list:
-!     se         - ensemble grid structure variable
-!     sa         - analysis grid structure variable
-!     p_e2a      - interpolation from ensemble to grid to analysis grid structure variable
-!     sube_vars  - input ensemble grid values in ensemble subdomain mode (as defined by se)
-!     regional   - true for regional grids--this code currently works only with global grids
-!                     need to fix this.
-!
-!   output argument list:
-!     suba_vars  - output analysis grid values in analysis subdomain mode (as defined by sa)
-!
-! attributes:
-!   language: f90
-!   machine:  ibm RS/6000 SP
-!
-!$$$
       use egrid2agrid_mod, only: egrid2agrid_ad,g_egrid2agrid_ad,egrid2agrid_parm
-      use m_mpimod, only: gsi_mpi_comm_world,mpi_real8
       implicit none
-
       type(sub2grid_info),   intent(in   ) :: se,sa
       type(egrid2agrid_parm),intent(in   ) :: p_e2a
       real(r_double),        intent(  out) :: sube_vars(se%inner_vars,se%lat2,se%lon2,se%num_fields)
@@ -2760,97 +2152,35 @@ end subroutine get_iuse_pe
          call egrid2agrid_ad(p_e2a,gride_vars,grida_vars,se%kbegin_loc,se%kend_loc)
       else
          do k=se%kbegin_loc,se%kend_loc
-           vectorx(k)=se%vector(k)
+            vectorx(k)=se%vector(k)
          end do
          call g_egrid2agrid_ad(p_e2a,gride_vars,grida_vars,se%kbegin_loc,se%kend_loc,vectorx)
       end if
       deallocate(grida_vars,vectorx)
       call general_grid2sub_r_double_rank4(se,gride_vars,sube_vars)
       deallocate(gride_vars)
-
    end subroutine general_sube2suba_r_double_rank4_ad
 
    subroutine general_suba2sube_r_single_rank1(sa,se,p_e2a,suba_vars,sube_vars,regional)
-!$$$  subprogram documentation block
-!                .      .    .                                       .
-! subprogram:    general_suba2sube_r_single_rank1  rank-1 interface
-!   prgmmr: todling          org: np22                date: 2011-07-26
-!
-! abstract: see general_suba2sube_r_single_rank4
-!
-! program history log:
-!   2010-03-01  parrish, initial documentation
-!   2011-07-26  todling, rank-1 interface
-!
-!   input argument list:
-!     sa         - ensemble grid structure variable
-!     se         - analysis grid structure variable
-!     p_e2a      - interpolation from ensemble to grid to analysis grid structure variable
-!     suba_vars  - input analysis grid values in analysis subdomain mode (as defined by sa)
-!     regional   - true for regional grids--this code currently works only with global grids
-!                     need to fix this.
-!
-!   output argument list:
-!     sube_vars  - output ensemble grid values in ensemble subdomain mode (as defined by se)
-!
-! attributes:
-!   language: f90
-!   machine:  ibm RS/6000 SP
-!
-!$$$
       use egrid2agrid_mod, only: g_agrid2egrid,egrid2agrid_parm
       use m_rerank, only: rerank
       implicit none
-
       type(sub2grid_info),   intent(in   ) :: sa,se
       type(egrid2agrid_parm),intent(in   ) :: p_e2a
       real(r_single),        intent(in   ) :: suba_vars(:)
       real(r_single),        intent(inout) :: sube_vars(:)
       logical,               intent(in   ) :: regional
-
-      real(r_single),pointer,dimension(:,:,:,:) :: suba_vars_r4=>NULL()
-      real(r_single),pointer,dimension(:,:,:,:) :: sube_vars_r4=>NULL()
+      real(r_single),pointer,dimension(:,:,:,:) :: suba_vars_r4=>NULL(), sube_vars_r4=>NULL()
       integer(i_kind) mold4(2,2,2,2)
 
       suba_vars_r4 => rerank(suba_vars,mold4,(/sa%inner_vars,sa%lat2,sa%lon2,sa%num_fields/))
       sube_vars_r4 => rerank(sube_vars,mold4,(/se%inner_vars,se%lat2,se%lon2,se%num_fields/))
-
       call general_suba2sube_r_single_rank4(sa,se,p_e2a,suba_vars_r4,sube_vars_r4,regional)
-
    end subroutine general_suba2sube_r_single_rank1
 
    subroutine general_suba2sube_r_single_rank4(sa,se,p_e2a,suba_vars,sube_vars,regional)
-!$$$  subprogram documentation block
-!                .      .    .                                       .
-! subprogram:    general_suba2sube_r_single_rank4  smoothing interpolate anl grid to ens grid
-!   prgmmr: parrish          org: np22                date: 2010-03-01
-!
-! abstract: smoothing interpolation from analysis grid to ensemble grid (analysis subdomain
-!            input, ensemble subdomain output).
-!
-! program history log:
-!   2010-03-01  parrish, initial documentation
-!
-!   input argument list:
-!     sa         - ensemble grid structure variable
-!     se         - analysis grid structure variable
-!     p_e2a      - interpolation from ensemble to grid to analysis grid structure variable
-!     suba_vars  - input analysis grid values in analysis subdomain mode (as defined by sa)
-!     regional   - true for regional grids--this code currently works only with global grids
-!                     need to fix this.
-!
-!   output argument list:
-!     sube_vars  - output ensemble grid values in ensemble subdomain mode (as defined by se)
-!
-! attributes:
-!   language: f90
-!   machine:  ibm RS/6000 SP
-!
-!$$$
       use egrid2agrid_mod, only: g_agrid2egrid,egrid2agrid_parm
-      use m_mpimod, only: gsi_mpi_comm_world,mpi_real8
       implicit none
-
       type(sub2grid_info),   intent(in   ) :: sa,se
       type(egrid2agrid_parm),intent(in   ) :: p_e2a
       real(r_single),        intent(in   ) :: suba_vars(sa%inner_vars,sa%lat2,sa%lon2,sa%num_fields)
@@ -2871,98 +2201,35 @@ end subroutine get_iuse_pe
          stop
       else
          do k=se%kbegin_loc,se%kend_loc
-           vectorx(k)=se%vector(k)
+            vectorx(k)=se%vector(k)
          end do
          call g_agrid2egrid(p_e2a,grida_vars,gride_vars,se%kbegin_loc,se%kend_loc,vectorx)
       end if
       deallocate(grida_vars,vectorx)
       call general_grid2sub_r_single_rank4(se,gride_vars,sube_vars)
       deallocate(gride_vars)
-
    end subroutine general_suba2sube_r_single_rank4
 
    subroutine general_suba2sube_r_double_rank1(sa,se,p_e2a,suba_vars,sube_vars,regional)
-!$$$  subprogram documentation block
-!                .      .    .                                       .
-! subprogram:    general_suba2sube_r_double_rank1  rank-1 interface
-!   prgmmr: todling          org: np22                date: 2011-07-26
-!
-! abstract: see general_suba2sube_r_double_rank4
-!
-! program history log:
-!   2010-03-01  parrish, initial documentation
-!   2011-07-26  todling, rank-1 interface
-!
-!   input argument list:
-!     sa         - ensemble grid structure variable
-!     se         - analysis grid structure variable
-!     p_e2a      - interpolation from ensemble to grid to analysis grid structure variable
-!     suba_vars  - input analysis grid values in analysis subdomain mode (as defined by sa)
-!     regional   - true for regional grids--this code currently works only with global grids
-!                     need to fix this.
-!
-!   output argument list:
-!     sube_vars  - output ensemble grid values in ensemble subdomain mode (as defined by se)
-!
-! attributes:
-!   language: f90
-!   machine:  ibm RS/6000 SP
-!
-!$$$
       use egrid2agrid_mod, only: g_agrid2egrid,egrid2agrid_parm
       use m_rerank, only: rerank
       implicit none
-
       type(sub2grid_info),   intent(in   ) :: sa,se
       type(egrid2agrid_parm),intent(in   ) :: p_e2a
       real(r_double),        intent(in   ) :: suba_vars(:)
       real(r_double),        intent(inout) :: sube_vars(:)
       logical,               intent(in   ) :: regional
-
-      real(r_double),pointer,dimension(:,:,:,:) :: suba_vars_r4=>NULL()
-      real(r_double),pointer,dimension(:,:,:,:) :: sube_vars_r4=>NULL()
+      real(r_double),pointer,dimension(:,:,:,:) :: suba_vars_r4=>NULL(), sube_vars_r4=>NULL()
       integer(i_kind) mold4(2,2,2,2)
 
       suba_vars_r4 => rerank(suba_vars,mold4,(/sa%inner_vars,sa%lat2,sa%lon2,sa%num_fields/))
       sube_vars_r4 => rerank(sube_vars,mold4,(/se%inner_vars,se%lat2,se%lon2,se%num_fields/))
-
       call general_suba2sube_r_double_rank4(sa,se,p_e2a,suba_vars_r4,sube_vars_r4,regional)
-
    end subroutine general_suba2sube_r_double_rank1
 
    subroutine general_suba2sube_r_double_rank4(sa,se,p_e2a,suba_vars,sube_vars,regional)
-!$$$  subprogram documentation block
-!                .      .    .                                       .
-! subprogram:    general_suba2sube_r_double_rank4  smoothing interpolate anl grid to ens grid
-!   prgmmr: parrish          org: np22                date: 2010-03-01
-!
-! abstract: smoothing interpolation from analysis grid to ensemble grid (analysis subdomain
-!            input, ensemble subdomain output).
-!
-! program history log:
-!   2010-03-01  parrish, initial documentation
-!   2012-02-08  parrish - add code for regional dual-res application.
-!
-!   input argument list:
-!     sa         - ensemble grid structure variable
-!     se         - analysis grid structure variable
-!     p_e2a      - interpolation from ensemble to grid to analysis grid structure variable
-!     suba_vars  - input analysis grid values in analysis subdomain mode (as defined by sa)
-!     regional   - true for regional grids--this code currently works only with global grids
-!                     need to fix this.
-!
-!   output argument list:
-!     sube_vars  - output ensemble grid values in ensemble subdomain mode (as defined by se)
-!
-! attributes:
-!   language: f90
-!   machine:  ibm RS/6000 SP
-!
-!$$$
       use egrid2agrid_mod, only: agrid2egrid,g_agrid2egrid,egrid2agrid_parm
-      use m_mpimod, only: gsi_mpi_comm_world,mpi_real8
       implicit none
-
       type(sub2grid_info),   intent(in   ) :: sa,se
       type(egrid2agrid_parm),intent(in   ) :: p_e2a
       real(r_double),        intent(in   ) :: suba_vars(sa%inner_vars,sa%lat2,sa%lon2,sa%num_fields)
@@ -2981,14 +2248,13 @@ end subroutine get_iuse_pe
          call agrid2egrid(p_e2a,grida_vars,gride_vars,se%kbegin_loc,se%kend_loc)
       else
          do k=se%kbegin_loc,se%kend_loc
-           vectorx(k)=se%vector(k)
+            vectorx(k)=se%vector(k)
          end do
          call g_agrid2egrid(p_e2a,grida_vars,gride_vars,se%kbegin_loc,se%kend_loc,vectorx)
       end if
       deallocate(grida_vars,vectorx)
       call general_grid2sub_r_double_rank4(se,gride_vars,sube_vars)
       deallocate(gride_vars)
-
    end subroutine general_suba2sube_r_double_rank4
 
 end module general_sub2grid_mod
