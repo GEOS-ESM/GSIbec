@@ -141,10 +141,13 @@ subroutine read_gfsens_multimember_(sgrid, xx, filenames, npe, mype)
 
   integer :: n_passes_est, sv, raw_rc
   integer, allocatable :: scatter_var_order(:), var_base_offset(:), owner_rank_for_var_lev(:,:)
+  integer :: req_tq, reqs_uv(2)
 
   if (nxpe <= 0 .or. nype <= 0 .or. npe /= nxpe * nype) then
     call die(myname_, 'NPE inconsistent with NxPE * NyPE', npe)
   endif
+
+  req_tq = MPI_REQUEST_NULL; reqs_uv = MPI_REQUEST_NULL
 
   nfiles_per_ens = size(filenames, 1)
   ens_count      = size(xx)
@@ -451,8 +454,23 @@ subroutine read_gfsens_multimember_(sgrid, xx, filenames, npe, mype)
     ! Active reader ranks read their assigned member's file via serial NF90_NOWRITE
     if (mype_fileid > 0 .and. my_group < n_active_in_pass) then
       iens = pass_base + my_group
-      tb2 = MPI_Wtime()
 
+      ! Pre-post nonblocking receive on 'tmp' (and 'ugrd'/'vgrd') BEFORE file I/O
+      ! so an early-finishing partner rank can RDMA transfer while we read/decompress!
+      req_tq = MPI_REQUEST_NULL
+      reqs_uv(:) = MPI_REQUEST_NULL
+      if (mype_vartype == NF90_FLOAT) then
+        if (partner_tq_world /= MPI_PROC_NULL .and. trim(mype_varname) == 'tmp') then
+          call MPI_Irecv(q_chunk_r4, size(q_chunk_r4), MPI_REAL, partner_tq_world, TAG_Q2T, &
+                         gsi_mpi_comm_world, req_tq, ierr)
+        endif
+        if (partner_uv_world /= MPI_PROC_NULL) then
+          call MPI_Irecv(uv_recv_r4, size(uv_recv_r4), MPI_REAL, partner_uv_world, TAG_UV, &
+                         gsi_mpi_comm_world, reqs_uv(1), ierr)
+        endif
+      endif
+
+      tb2 = MPI_Wtime()
       raw_rc = 1
       ! Fast path: 3D float32 slab-chunked deflated dataset -> sequential raw chunk reads + 8-thread OpenMP zlib
       if (mype_vartype == NF90_FLOAT .and. mype_nlev > 1) then
@@ -499,6 +517,35 @@ subroutine read_gfsens_multimember_(sgrid, xx, filenames, npe, mype)
 
       ! --- Pre-scatter physics, cache-blocked OpenMP transpose, poles, & halos ---
       if (mype_vartype == NF90_FLOAT) then
+        ! Immediately initiate nonblocking sends as soon as d4r4 is in memory!
+        if (partner_tq_world /= MPI_PROC_NULL .and. trim(mype_varname) == 'spfh') then
+          call MPI_Isend(d4r4(:,:,mype_lbegin:mype_lend), size(d4r4), MPI_REAL, partner_tq_world, &
+                         TAG_Q2T, gsi_mpi_comm_world, req_tq, ierr)
+        endif
+        if (partner_uv_world /= MPI_PROC_NULL) then
+          do k = mype_lbegin, mype_lend
+            ii = k - mype_lbegin + 1
+            uv_send_r4(:, 2*ii - 1) = d4r4(:,            1, k)
+            uv_send_r4(:, 2*ii    ) = d4r4(:, sgrid%nlat-2, k)
+          enddo
+          call MPI_Isend(uv_send_r4, size(uv_send_r4), MPI_REAL, partner_uv_world, TAG_UV, &
+                         gsi_mpi_comm_world, reqs_uv(2), ierr)
+        endif
+
+        ! For 'tmp', wait for pre-posted q_chunk_r4 and fuse Tv into d4r4 before transpose
+        if (partner_tq_world /= MPI_PROC_NULL .and. trim(mype_varname) == 'tmp') then
+          call MPI_Wait(req_tq, MPI_STATUS_IGNORE, ierr)
+          !$omp parallel do schedule(static) private(k, j, i)
+          do k = mype_lbegin, mype_lend
+            do j = 1, sgrid%nlat - 2
+              do i = 1, sgrid%nlon
+                d4r4(i,j,k) = d4r4(i,j,k) * (1.0_4 + real(fv, 4) * max(0.0_4, q_chunk_r4(i,j,k)))
+              enddo
+            enddo
+          enddo
+          !$omp end parallel do
+        endif
+
         if (trim(mype_varname) == 'pressfc') then
           !$omp parallel workshare
           d4r4(:,:,mype_lbegin:mype_lend) = d4r4(:,:,mype_lbegin:mype_lend) * Pa_to_cb
@@ -506,24 +553,24 @@ subroutine read_gfsens_multimember_(sgrid, xx, filenames, npe, mype)
         endif
 
         ! Pairwise T <-> Q exchange for virtual temperature (bit-for-bit identical)
-        if (partner_tq_world /= MPI_PROC_NULL) then
-          if (trim(mype_varname) == 'tmp') then
-            call MPI_Recv(q_chunk_r4, size(q_chunk_r4), MPI_REAL, partner_tq_world, TAG_Q2T, &
-                          gsi_mpi_comm_world, MPI_STATUS_IGNORE, ierr)
-            !$omp parallel do schedule(static) private(k, j, i)
-            do k = mype_lbegin, mype_lend
-              do j = 1, sgrid%nlat - 2
-                do i = 1, sgrid%nlon
-                  d4r4(i,j,k) = d4r4(i,j,k) * (1.0_4 + real(fv, 4) * max(0.0_4, q_chunk_r4(i,j,k)))
-                enddo
-              enddo
-            enddo
-            !$omp end parallel do
-          elseif (trim(mype_varname) == 'spfh') then
-            call MPI_Send(d4r4(:,:,mype_lbegin:mype_lend), size(d4r4), MPI_REAL, partner_tq_world, TAG_Q2T, &
-                          gsi_mpi_comm_world, ierr)
-          endif
-        endif
+        !if (partner_tq_world /= MPI_PROC_NULL) then
+        !  if (trim(mype_varname) == 'tmp') then
+        !    call MPI_Recv(q_chunk_r4, size(q_chunk_r4), MPI_REAL, partner_tq_world, TAG_Q2T, &
+        !                  gsi_mpi_comm_world, MPI_STATUS_IGNORE, ierr)
+        !    !$omp parallel do schedule(static) private(k, j, i)
+        !    do k = mype_lbegin, mype_lend
+        !      do j = 1, sgrid%nlat - 2
+        !        do i = 1, sgrid%nlon
+        !          d4r4(i,j,k) = d4r4(i,j,k) * (1.0_4 + real(fv, 4) * max(0.0_4, q_chunk_r4(i,j,k)))
+        !        enddo
+        !      enddo
+        !    enddo
+        !    !$omp end parallel do
+        !  elseif (trim(mype_varname) == 'spfh') then
+        !    call MPI_Send(d4r4(:,:,mype_lbegin:mype_lend), size(d4r4), MPI_REAL, partner_tq_world, TAG_Q2T, &
+        !                  gsi_mpi_comm_world, ierr)
+        !  endif
+        !endif
 
         ! Cache-blocked OpenMP transpose + N->S latitude flip
         !$omp parallel do collapse(2) schedule(static) private(k, j_blk, i_blk, j, i)
@@ -559,15 +606,7 @@ subroutine read_gfsens_multimember_(sgrid, xx, filenames, npe, mype)
           !$omp end parallel do
         else
           ! Pairwise U <-> V pole row exchange (replaces 4 x 76-rank MPI_Allreduces with 1 Sendrecv!)
-          do k = mype_lbegin, mype_lend
-            ii = k - mype_lbegin + 1
-            uv_send_r4(:, 2*ii - 1) = d4r4(:,            1, k)  ! North row
-            uv_send_r4(:, 2*ii    ) = d4r4(:, sgrid%nlat-2, k)  ! South row
-          enddo
-
-          call MPI_Sendrecv(uv_send_r4, size(uv_send_r4), MPI_REAL, partner_uv_world, TAG_UV, &
-                            uv_recv_r4, size(uv_recv_r4), MPI_REAL, partner_uv_world, TAG_UV, &
-                            gsi_mpi_comm_world, MPI_STATUS_IGNORE, ierr)
+          call MPI_Waitall(2, reqs_uv, MPI_STATUSES_IGNORE, ierr)
 
           rnlon_r4 = 1.0_4 / real(sgrid%nlon, 4)
           !$omp parallel do schedule(static) private(k, ii, j, polnu_r4, polnv_r4, polsu_r4, polsv_r4)
@@ -616,7 +655,7 @@ subroutine read_gfsens_multimember_(sgrid, xx, filenames, npe, mype)
       else
         call die(myname_, 'Pre-scatter transpose/poles only implemented for NF90_FLOAT ensemble files', mype_vartype)
       endif
-
+      if (req_tq /= MPI_REQUEST_NULL) call MPI_Wait(req_tq, MPI_STATUS_IGNORE, ierr)
       te3 = MPI_Wtime()
       times(3) = times(3) + (te3 - te2)
     endif
@@ -736,13 +775,14 @@ subroutine read_gfsens_multimember_(sgrid, xx, filenames, npe, mype)
      enddo
   end subroutine compute_loncs_nc_
 
-  !---------------------------------------------------------------------------
-  ! Assign all available ranks in a member group without leaving remainder
-  ! ranks idle, while guaranteeing:
-  !   1. (ugrd, vgrd) receive identical rank counts -> exact 1:1 level alignment
-  !   2. (tmp,  spfh) receive identical rank counts -> exact 1:1 level alignment
-  !   3. Dense high-entropy 3D fields (ugrd/vgrd, tmp/spfh, o3mr, clwmr, icmr)
-  !      receive extra ranks ahead of sparse hydrometeors (snmr, rwmr, grle).
+!---------------------------------------------------------------------------
+  ! Assign all available ranks in a member group using density/coupling weights
+  ! while keeping:
+  !   1. (ugrd, vgrd) at identical rank counts -> exact 1:1 level alignment
+  !   2. (tmp,  spfh) at identical rank counts -> exact 1:1 level alignment
+  !   3. Heavy coupled fields (weight 3: ugrd, vgrd, tmp, spfh) and dense
+  !      scalars (weight 2: o3mr) prioritized over sparse hydrometeors
+  !      (weight 1: clwmr, icmr, rwmr, snmr, grle).
   subroutine distribute_io_work_paired(npes, total_vars, var_names_in, var_nz_in, var_fileid_in, &
                                        out_fileid, out_varname, out_lvlbegin, out_lvlend, out_nlev)
     implicit none
@@ -753,15 +793,17 @@ subroutine read_gfsens_multimember_(sgrid, xx, filenames, npe, mype)
     character(len=72),intent(out) :: out_varname(npes)
     integer(kind=4),  intent(out) :: out_nlev(0:npes-1)
 
-    integer :: nlvl2d, nlvl3d, nlvl3d_small, base_cores, rem_cores, prev_rem
+    integer :: nlvl2d, nlvl3d, nlvl3d_small, avail_3d, rem_cores
     integer :: i, k, nn, nz, my_cores, per_rank
     integer :: idx3d_u, idx3d_v, idx3d_t, idx3d_q
-    integer, allocatable :: cores_for_var(:), is_large_3d(:), single_prio(:)
+    integer :: total_weight, add_each, best_unit
+    real(8) :: best_score, unit_score
+    integer, allocatable :: cores_for_var(:), is_large_3d(:), var_weight(:)
     character(len=32) :: vname
 
     out_fileid = 0; out_varname = ""; out_lvlbegin = 0; out_lvlend = 0; out_nlev = 0
-    allocate(cores_for_var(total_vars), is_large_3d(total_vars))
-    cores_for_var(:) = 0; is_large_3d(:) = 0
+    allocate(cores_for_var(total_vars), is_large_3d(total_vars), var_weight(total_vars))
+    cores_for_var(:) = 0; is_large_3d(:) = 0; var_weight(:) = 0
 
     nlvl2d = 0; nlvl3d = 0; nlvl3d_small = 0
     idx3d_u = 0; idx3d_v = 0; idx3d_t = 0; idx3d_q = 0
@@ -771,10 +813,21 @@ subroutine read_gfsens_multimember_(sgrid, xx, filenames, npe, mype)
         nlvl3d = nlvl3d + 1
         is_large_3d(i) = 1
         vname = trim(adjustl(var_names_in(i)))
-        if (vname == 'ugrd') idx3d_u = i
-        if (vname == 'vgrd') idx3d_v = i
-        if (vname == 'tmp')  idx3d_t = i
-        if (vname == 'spfh') idx3d_q = i
+        select case (vname)
+        case ('ugrd')
+          idx3d_u = i; var_weight(i) = 3
+        case ('vgrd')
+          idx3d_v = i; var_weight(i) = 3
+        case ('tmp')
+          idx3d_t = i; var_weight(i) = 3
+        case ('spfh')
+          idx3d_q = i; var_weight(i) = 3
+        case ('clwmr', 'icmr', 'rwmr', 'snmr', 'grle')
+          var_weight(i) = 1
+        case default
+          ! Dense uncoupled 3D scalars (e.g., o3mr)
+          var_weight(i) = 2
+        end select
       elseif (var_nz_in(i) > 1) then
         nlvl3d_small = nlvl3d_small + var_nz_in(i)
       else
@@ -787,63 +840,117 @@ subroutine read_gfsens_multimember_(sgrid, xx, filenames, npe, mype)
     endif
 
     if (nlvl3d > 0) then
-      base_cores = (npes - nlvl2d - nlvl3d_small) / nlvl3d
-      rem_cores  = (npes - nlvl2d - nlvl3d_small) - (nlvl3d * base_cores)
+      avail_3d = npes - nlvl2d - nlvl3d_small
 
+      ! Step 1: Give every large 3D variable a baseline of 1 core
       do i = 1, total_vars
-        if (is_large_3d(i) == 1) cores_for_var(i) = min(base_cores, var_nz_in(i))
+        if (is_large_3d(i) == 1) cores_for_var(i) = 1
       enddo
+      rem_cores    = avail_3d - nlvl3d
+      total_weight = sum(var_weight, mask=(is_large_3d == 1))
 
-      ! Build priority list of non-paired large 3D fields (densest fields first)
-      allocate(single_prio(total_vars))
-      nn = 0
-      ! Pass A: dense ozone & cloud water/ice
-      do i = 1, total_vars
-        if (is_large_3d(i) == 1 .and. i /= idx3d_u .and. i /= idx3d_v .and. &
-            i /= idx3d_t .and. i /= idx3d_q) then
-          vname = trim(adjustl(var_names_in(i)))
-          if (vname == 'o3mr' .or. vname == 'clwmr' .or. vname == 'icmr') then
-            nn = nn + 1; single_prio(nn) = i
+      ! Step 2: Proportional initial share of remaining cores by weight,
+      !         allocating coupled pairs (u/v and t/q) symmetrically
+      if (rem_cores > 0 .and. total_weight > 0) then
+        ! Coupled pair 1: ugrd & vgrd
+        if (idx3d_u > 0 .and. idx3d_v > 0) then
+          add_each = (rem_cores * var_weight(idx3d_u)) / total_weight
+          add_each = min(add_each, rem_cores / 2, &
+                         var_nz_in(idx3d_u) - cores_for_var(idx3d_u), &
+                         var_nz_in(idx3d_v) - cores_for_var(idx3d_v))
+          if (add_each > 0) then
+            cores_for_var(idx3d_u) = cores_for_var(idx3d_u) + add_each
+            cores_for_var(idx3d_v) = cores_for_var(idx3d_v) + add_each
           endif
         endif
-      enddo
-      ! Pass B: any other uncoupled 3D fields (hydrometeors, etc.)
-      do i = 1, total_vars
-        if (is_large_3d(i) == 1 .and. i /= idx3d_u .and. i /= idx3d_v .and. &
-            i /= idx3d_t .and. i /= idx3d_q) then
-          if (.not. any(single_prio(1:nn) == i)) then
-            nn = nn + 1; single_prio(nn) = i
+
+        ! Coupled pair 2: tmp & spfh
+        if (idx3d_t > 0 .and. idx3d_q > 0) then
+          add_each = (rem_cores * var_weight(idx3d_t)) / total_weight
+          add_each = min(add_each, (avail_3d - sum(cores_for_var)) / 2, &
+                         var_nz_in(idx3d_t) - cores_for_var(idx3d_t), &
+                         var_nz_in(idx3d_q) - cores_for_var(idx3d_q))
+          if (add_each > 0) then
+            cores_for_var(idx3d_t) = cores_for_var(idx3d_t) + add_each
+            cores_for_var(idx3d_q) = cores_for_var(idx3d_q) + add_each
           endif
         endif
-      enddo
 
-      ! Distribute remainder cores round-robin: coupled pairs first (2 cores at a time),
-      ! then uncoupled 3D fields in density priority order
+        ! Uncoupled large 3D fields (including unpaired u/v/t/q if only one member of pair exists)
+        do i = 1, total_vars
+          if (is_large_3d(i) == 0) cycle
+          if (idx3d_u > 0 .and. idx3d_v > 0 .and. (i == idx3d_u .or. i == idx3d_v)) cycle
+          if (idx3d_t > 0 .and. idx3d_q > 0 .and. (i == idx3d_t .or. i == idx3d_q)) cycle
+
+          add_each = (rem_cores * var_weight(i)) / total_weight
+          add_each = min(add_each, avail_3d - sum(cores_for_var), var_nz_in(i) - cores_for_var(i))
+          if (add_each > 0) cores_for_var(i) = cores_for_var(i) + add_each
+        enddo
+      endif
+
+      rem_cores = avail_3d - sum(cores_for_var)
+
+      ! Step 3: Greedily assign any leftover cores to whichever variable (or coupled pair)
+      !         currently has the highest weighted slab load per rank: weight * nz / cores
       do while (rem_cores > 0)
-        prev_rem = rem_cores
-        if (rem_cores >= 2 .and. idx3d_u > 0 .and. idx3d_v > 0 .and. &
-            cores_for_var(idx3d_u) < var_nz_in(idx3d_u)) then
+        best_unit  = 0
+        best_score = -1.0_8
+
+        ! Candidate -1: (ugrd, vgrd) pair (requires 2 available cores)
+        if (rem_cores >= 2 .and. idx3d_u > 0 .and. idx3d_v > 0) then
+          if (cores_for_var(idx3d_u) < var_nz_in(idx3d_u) .and. &
+              cores_for_var(idx3d_v) < var_nz_in(idx3d_v)) then
+            unit_score = real(var_weight(idx3d_u) * var_nz_in(idx3d_u), 8) / &
+                         real(cores_for_var(idx3d_u), 8)
+            if (unit_score > best_score) then
+              best_score = unit_score
+              best_unit  = -1
+            endif
+          endif
+        endif
+
+        ! Candidate -2: (tmp, spfh) pair (requires 2 available cores)
+        if (rem_cores >= 2 .and. idx3d_t > 0 .and. idx3d_q > 0) then
+          if (cores_for_var(idx3d_t) < var_nz_in(idx3d_t) .and. &
+              cores_for_var(idx3d_q) < var_nz_in(idx3d_q)) then
+            unit_score = real(var_weight(idx3d_t) * var_nz_in(idx3d_t), 8) / &
+                         real(cores_for_var(idx3d_t), 8)
+            if (unit_score > best_score) then
+              best_score = unit_score
+              best_unit  = -2
+            endif
+          endif
+        endif
+
+        ! Candidates 1..total_vars: uncoupled 3D variables (requires 1 available core)
+        do i = 1, total_vars
+          if (is_large_3d(i) == 0) cycle
+          if (idx3d_u > 0 .and. idx3d_v > 0 .and. (i == idx3d_u .or. i == idx3d_v)) cycle
+          if (idx3d_t > 0 .and. idx3d_q > 0 .and. (i == idx3d_t .or. i == idx3d_q)) cycle
+          if (cores_for_var(i) < var_nz_in(i)) then
+            unit_score = real(var_weight(i) * var_nz_in(i), 8) / real(cores_for_var(i), 8)
+            if (unit_score > best_score) then
+              best_score = unit_score
+              best_unit  = i
+            endif
+          endif
+        enddo
+
+        if (best_unit == -1) then
           cores_for_var(idx3d_u) = cores_for_var(idx3d_u) + 1
           cores_for_var(idx3d_v) = cores_for_var(idx3d_v) + 1
           rem_cores = rem_cores - 2
-        endif
-        if (rem_cores >= 2 .and. idx3d_t > 0 .and. idx3d_q > 0 .and. &
-            cores_for_var(idx3d_t) < var_nz_in(idx3d_t)) then
+        elseif (best_unit == -2) then
           cores_for_var(idx3d_t) = cores_for_var(idx3d_t) + 1
           cores_for_var(idx3d_q) = cores_for_var(idx3d_q) + 1
           rem_cores = rem_cores - 2
+        elseif (best_unit > 0) then
+          cores_for_var(best_unit) = cores_for_var(best_unit) + 1
+          rem_cores = rem_cores - 1
+        else
+          exit  ! No eligible variable or pair can accept remaining core(s)
         endif
-        do k = 1, nn
-          if (rem_cores <= 0) exit
-          i = single_prio(k)
-          if (cores_for_var(i) < var_nz_in(i)) then
-            cores_for_var(i) = cores_for_var(i) + 1
-            rem_cores = rem_cores - 1
-          endif
-        enddo
-        if (rem_cores == prev_rem) exit ! <-- Guaranteed termination if no variable could accept remaining core(s)
       enddo
-      deallocate(single_prio)
     endif
 
     ! Populate per-rank assignments
@@ -884,7 +991,7 @@ subroutine read_gfsens_multimember_(sgrid, xx, filenames, npe, mype)
       endif
     enddo
 
-    deallocate(cores_for_var, is_large_3d)
+    deallocate(cores_for_var, is_large_3d, var_weight)
   end subroutine distribute_io_work_paired
 
   !---------------------------------------------------------------------------

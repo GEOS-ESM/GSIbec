@@ -1,6 +1,6 @@
 /*
- * Fast raw-chunk HDF5 reader + OpenMP parallel zlib decompression for 4D
- * slab-chunked (1, 1, ny, nx) float32 NetCDF-4 / HDF5 atmospheric fields.
+ * Fast raw-chunk HDF5 reader + coalesced POSIX pread + OpenMP parallel zlib
+ * decompression for 4D slab-chunked (1, 1, ny, nx) float32 NetCDF-4 / HDF5 fields.
  *
  * Returns:
  *   0 : Success (data populated in out_buf)
@@ -8,11 +8,15 @@
  *  <0 : Hard I/O or decompression error
  */
 
+#define _POSIX_C_SOURCE 200809L
+
+#include <errno.h>
+#include <fcntl.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 #include <hdf5.h>
-#include <hdf5_hl.h>
 #include <zlib.h>
 
 #ifdef _OPENMP
@@ -50,7 +54,7 @@ int read_deflated_3d_slabs_c(const char *filename,
     H5Eset_auto2(H5E_DEFAULT, NULL, NULL);
 
     hid_t fapl = H5Pcreate(H5P_FILE_ACCESS);
-    /* Disable HDF5 raw data chunk cache since we bypass it via H5Dread_chunk */
+    /* Disable HDF5 raw data chunk cache since we bypass HDF5 chunk reads */
     H5Pset_cache(fapl, 0, 0, 0, 0.0);
 
     hid_t file_id = H5Fopen(filename, H5F_ACC_RDONLY, fapl);
@@ -118,36 +122,94 @@ int read_deflated_3d_slabs_c(const char *filename,
                     const size_t slab_elems = (size_t)nx * (size_t)ny;
                     const size_t slab_bytes = slab_elems * sizeof(float);
 
-                    uint8_t **raw_chunks = (uint8_t **)calloc((size_t)nlev, sizeof(uint8_t *));
+                    haddr_t  *addrs      = (haddr_t *)calloc((size_t)nlev, sizeof(haddr_t));
                     hsize_t  *raw_sizes  = (hsize_t *)calloc((size_t)nlev, sizeof(hsize_t));
                     uint32_t *filt_masks = (uint32_t *)calloc((size_t)nlev, sizeof(uint32_t));
+                    uint8_t **raw_ptrs   = (uint8_t **)calloc((size_t)nlev, sizeof(uint8_t *));
+                    uint8_t  *arena      = NULL;
 
-                    if (raw_chunks && raw_sizes && filt_masks) {
+                    if (addrs && raw_sizes && filt_masks && raw_ptrs) {
                         int io_err = 0;
+                        size_t total_alloc = 0;
 
-                        /* Phase A (Serial on rank thread 0): sequential raw chunk reads from Lustre */
+                        /* Phase A.1: Query file byte offset, compressed size, and filter mask once */
                         for (int idx = 0; idx < nlev; ++idx) {
                             hsize_t offset[4] = {0, (hsize_t)(lbegin - 1 + idx), 0, 0};
-                            hsize_t cbytes = 0;
-
-                            if (H5Dget_chunk_storage_size(dset_id, offset, &cbytes) < 0 || cbytes == 0) {
-                                io_err = 1;
-                                break;
-                            }
-                            raw_sizes[idx] = cbytes;
-                            raw_chunks[idx] = (uint8_t *)malloc((size_t)cbytes);
-                            if (!raw_chunks[idx]) {
-                                io_err = -2;
-                                break;
-                            }
-                            if (H5Dread_chunk(dset_id, H5P_DEFAULT, offset,
-                                              &filt_masks[idx], raw_chunks[idx]) < 0) {
-                                io_err = -3;
+                            if (H5Dget_chunk_info_by_coord(dset_id, offset, &filt_masks[idx],
+                                                           &addrs[idx], &raw_sizes[idx]) < 0 ||
+                                addrs[idx] == HADDR_UNDEF || raw_sizes[idx] == 0) {
+                                io_err = 1; /* Unallocated fill-value chunk -> fall back to nf90_get_var */
                                 break;
                             }
                         }
 
-                        /* Phase B (OpenMP parallel across all 8 threads): zlib inflate (+ unshuffle) */
+                        /* Phase A.2: Coalesce contiguous/near-contiguous disk runs into large pread() calls */
+                        if (io_err == 0) {
+                            const haddr_t MAX_GAP = 65536; /* Coalesce across <= 64 KB HDF5 B-tree gaps */
+                            int fd = open(filename, O_RDONLY);
+                            if (fd < 0) {
+                                io_err = -2;
+                            } else {
+                                int run_start = 0;
+                                while (run_start < nlev) {
+                                    haddr_t r_begin = addrs[run_start];
+                                    haddr_t r_end   = r_begin + raw_sizes[run_start];
+                                    int run_end = run_start + 1;
+                                    while (run_end < nlev && addrs[run_end] >= r_end &&
+                                           (addrs[run_end] - r_end) <= MAX_GAP) {
+                                        r_end = addrs[run_end] + raw_sizes[run_end];
+                                        run_end++;
+                                    }
+                                    total_alloc += (size_t)(r_end - r_begin);
+                                    run_start = run_end;
+                                }
+
+                                arena = (uint8_t *)malloc(total_alloc);
+                                if (!arena) {
+                                    io_err = -3;
+                                } else {
+                                    size_t cursor = 0;
+                                    run_start = 0;
+                                    while (run_start < nlev && io_err == 0) {
+                                        haddr_t r_begin = addrs[run_start];
+                                        haddr_t r_end   = r_begin + raw_sizes[run_start];
+                                        int run_end = run_start + 1;
+                                        while (run_end < nlev && addrs[run_end] >= r_end &&
+                                               (addrs[run_end] - r_end) <= MAX_GAP) {
+                                            r_end = addrs[run_end] + raw_sizes[run_end];
+                                            run_end++;
+                                        }
+
+                                        size_t run_bytes = (size_t)(r_end - r_begin);
+                                        uint8_t *dst = arena + cursor;
+                                        size_t done = 0;
+                                        while (done < run_bytes) {
+                                            ssize_t nrd = pread(fd, dst + done, run_bytes - done,
+                                                                (off_t)(r_begin + done));
+                                            if (nrd < 0) {
+                                                if (errno == EINTR) continue; /* Safe under perf/HPCToolkit signals! */
+                                                io_err = -4;
+                                                break;
+                                            }
+                                            if (nrd == 0) {
+                                                io_err = -4; /* Unexpected EOF */
+                                                break;
+                                            }
+                                            done += (size_t)nrd;
+                                        }
+
+                                        for (int idx = run_start; idx < run_end; ++idx) {
+                                            raw_ptrs[idx] = dst + (size_t)(addrs[idx] - r_begin);
+                                        }
+                                        cursor += run_bytes;
+                                        run_start = run_end;
+                                    }
+                                }
+                                close(fd);
+                            }
+                        }
+
+                        /* Phase B (OpenMP parallel across all threads): zlib inflate (+ unshuffle) */
                         if (io_err == 0) {
                             int decomp_err = 0;
 
@@ -165,14 +227,14 @@ int read_deflated_3d_slabs_c(const char *filename,
 
                                 if (!chunk_deflated && !chunk_shuffled) {
                                     if ((size_t)raw_sizes[idx] == slab_bytes) {
-                                        memcpy(dst_slab, raw_chunks[idx], slab_bytes);
+                                        memcpy(dst_slab, raw_ptrs[idx], slab_bytes);
                                     } else {
                                         decomp_err = 1;
                                     }
                                 } else if (chunk_deflated && !chunk_shuffled) {
                                     uLongf dest_len = (uLongf)slab_bytes;
                                     int zrc = uncompress((Bytef *)dst_slab, &dest_len,
-                                                         (const Bytef *)raw_chunks[idx],
+                                                         (const Bytef *)raw_ptrs[idx],
                                                          (uLong)raw_sizes[idx]);
                                     if (zrc != Z_OK || (size_t)dest_len != slab_bytes) {
                                         decomp_err = 1;
@@ -184,7 +246,7 @@ int read_deflated_3d_slabs_c(const char *filename,
                                     } else {
                                         uLongf dest_len = (uLongf)slab_bytes;
                                         int zrc = uncompress((Bytef *)tmp_shuf, &dest_len,
-                                                             (const Bytef *)raw_chunks[idx],
+                                                             (const Bytef *)raw_ptrs[idx],
                                                              (uLong)raw_sizes[idx]);
                                         if (zrc != Z_OK || (size_t)dest_len != slab_bytes) {
                                             decomp_err = 1;
@@ -196,7 +258,7 @@ int read_deflated_3d_slabs_c(const char *filename,
                                 } else {
                                     /* Shuffled without deflate */
                                     if ((size_t)raw_sizes[idx] == slab_bytes) {
-                                        unshuffle_float32(raw_chunks[idx], dst_slab, slab_elems);
+                                        unshuffle_float32(raw_ptrs[idx], dst_slab, slab_elems);
                                     } else {
                                         decomp_err = 1;
                                     }
@@ -205,17 +267,14 @@ int read_deflated_3d_slabs_c(const char *filename,
 
                             ret_code = (decomp_err == 0) ? 0 : 1;
                         } else {
-                            /* Fall back cleanly to nf90_get_var if chunk storage query returned 0 */
+                            /* Fall back cleanly to nf90_get_var if an unallocated chunk was seen */
                             ret_code = (io_err > 0) ? 1 : io_err;
                         }
                     }
 
-                    if (raw_chunks) {
-                        for (int idx = 0; idx < nlev; ++idx) {
-                            free(raw_chunks[idx]);
-                        }
-                        free(raw_chunks);
-                    }
+                    free(arena);
+                    free(raw_ptrs);
+                    free(addrs);
                     free(raw_sizes);
                     free(filt_masks);
                 }
