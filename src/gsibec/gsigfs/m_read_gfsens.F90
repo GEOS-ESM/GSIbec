@@ -49,35 +49,6 @@ module m_read_gfsens
   integer(i_kind), allocatable, dimension(:) :: disp_spec
   integer(i_kind) :: nlat_g, nlon_g, iglobal, nsig1o
 
-  integer, parameter :: numfiles = 1
-
-  ! Subcommunicator
-  integer :: read_comm, write_comm
-
-  ! MPI_Info
-  integer :: info
-
-  ! spread_comm communicator is used to distribute reads to all nodes in the job
-  integer :: node_comm, spread_comm, node_count
-  integer :: local_rank, spread_mype, is_node_leader, total_nodes, batch_size
-  integer, allocatable :: spread_to_world(:)
-  integer, allocatable :: reqs_p1(:), reqs_p2(:)
-
-  integer :: my_var_index
-  integer :: ntotallev
-  integer :: mype_lbegin,mype_lend
-  integer :: mype_vartype
-  integer :: mype_fileid
-  integer :: cached_globalsizes(2)=0  ! Local copy of the grid dimensions needed in order to track changes (dual resolution cases)
-  logical :: first_pass = .true. ! Some arrays need only be allocated once
-  logical :: need_to_reallocate_ps = .false. ! Some arrays need only be allocated once
-  character(len=72) :: mype_varname
-
-  integer(kind=4), allocatable :: LevelToProcMap(:), LevelToVariableMap(:), LevelToLevelMap(:), VarToVarMap(:)
-  integer(kind=4), allocatable :: nc_vartype(:), numvarfile(:), nlevpervar(:)
-  character(len=72), allocatable :: varnames(:)
-  character(len=NF90_MAX_NAME), allocatable :: FileNamesToProcess(:)  ! This holds all the file names for a given ensemble member
-
 contains
 
 subroutine read_gfsens_new_(sgrid, xx, filename, npe, mype)
@@ -102,6 +73,18 @@ subroutine read_gfsens_multimember_(sgrid, xx, filenames, npe, mype)
   use, intrinsic :: iso_c_binding
   implicit none
 
+  interface
+    integer(c_int) function read_deflated_3d_slabs_c(filename, varname, nx, ny, lbegin, lend, out_buf) &
+        bind(C, name="read_deflated_3d_slabs_c")
+      import :: c_char, c_int, c_float
+      implicit none
+      character(kind=c_char), intent(in) :: filename(*)
+      character(kind=c_char), intent(in) :: varname(*)
+      integer(c_int), value, intent(in)  :: nx, ny, lbegin, lend
+      real(c_float), intent(out)         :: out_buf(*)
+    end function read_deflated_3d_slabs_c
+  end interface
+
   real(4), parameter :: Pa_to_cb = 1.0e-3_4
   integer, parameter :: TILE_B = 32  ! Cache-blocking tile size for OpenMP transpose
   character(len=*), parameter :: myname_ = myname//'::read_gfsens_multimember_'
@@ -120,9 +103,9 @@ subroutine read_gfsens_multimember_(sgrid, xx, filenames, npe, mype)
   integer :: n_cand_vars, nvars, i, j, k, f, v, iret, ierr, ncid, var_id, ndim, xtype
   integer :: dimids(4), dimlen, ntotallev_one, ntotallev_pass
   character(len=72), allocatable :: cand_gsi_names(:), cand_file_names(:)
-  integer, allocatable :: cand_is_2d(:), cand_true_idx(:), cand_fileid(:), cand_nlev(:), cand_xtype(:)
+  integer, allocatable :: cand_is_2d(:), cand_true_idx(:), cand_fileid(:), cand_nlev(:), cand_xtype(:), cand_ndims(:)
   character(len=72), allocatable :: bundle_vars(:), varnames(:)
-  integer, allocatable :: bundle_is_2d(:), bundle_true_idx(:), var_fileid(:)
+  integer, allocatable :: bundle_is_2d(:), bundle_true_idx(:), var_fileid(:), var_ndims(:)
   integer(kind=4), allocatable :: nlevpervar(:), nc_vartype(:), VarToVarMap(:)
 
   ! Multi-member grouping
@@ -133,7 +116,7 @@ subroutine read_gfsens_multimember_(sgrid, xx, filenames, npe, mype)
   integer(kind=4), allocatable :: grp_nlev(:)
 
   ! Per-rank assignment inside its member group
-  integer :: mype_fileid, mype_lbegin, mype_lend, mype_nlev, mype_vartype
+  integer :: mype_fileid, mype_lbegin, mype_lend, mype_nlev, mype_vartype, mype_ndims
   character(len=72) :: mype_varname
   integer :: file_idx_t, file_idx_q, file_idx_u, file_idx_v, l_counter
   integer :: partner_tq_world, partner_uv_world
@@ -150,11 +133,14 @@ subroutine read_gfsens_multimember_(sgrid, xx, filenames, npe, mype)
   real(4) :: rnlon_r4, sums_f, sumn_f, polnu_r4, polnv_r4, polsu_r4, polsv_r4
   real(8) :: rnlon_r8, sums_d, sumn_d
 
-  integer :: pass_base, pass_end, iens, g, offset, l, ii, jj, i_blk, j_blk, id_sst
+  integer :: pass_base, pass_end, iens, g, l, ii, i_blk, j_blk, id_sst
   integer(kind=4) :: starts(4), counts(4), pe_layout(2)
   integer :: nlvl2d, nlvl3d_small, nlvl3d
   real(kind=8) :: tb1, tb2, te1, te2, te3, tb4, te4, tb5, te5, times(5), walltime(5)
   integer, parameter :: TAG_Q2T = 100, TAG_UV = 200
+
+  integer :: n_passes_est, sv, raw_rc
+  integer, allocatable :: scatter_var_order(:), var_base_offset(:), owner_rank_for_var_lev(:,:)
 
   if (nxpe <= 0 .or. nype <= 0 .or. npe /= nxpe * nype) then
     call die(myname_, 'NPE inconsistent with NxPE * NyPE', npe)
@@ -193,7 +179,7 @@ subroutine read_gfsens_multimember_(sgrid, xx, filenames, npe, mype)
 
   allocate(cand_gsi_names(n_cand_vars), cand_file_names(n_cand_vars))
   allocate(cand_is_2d(n_cand_vars), cand_true_idx(n_cand_vars))
-  allocate(cand_fileid(n_cand_vars), cand_nlev(n_cand_vars), cand_xtype(n_cand_vars))
+  allocate(cand_fileid(n_cand_vars), cand_nlev(n_cand_vars), cand_xtype(n_cand_vars), cand_ndims(n_cand_vars))
 
   i = 0
   do j = 1, xx(1)%n2d
@@ -213,7 +199,7 @@ subroutine read_gfsens_multimember_(sgrid, xx, filenames, npe, mype)
   enddo
 
   ! 3. Rank 0 discovers which of the nfiles_per_ens files contains each variable, its levels, & type
-  cand_fileid(:) = 0; cand_nlev(:) = 0; cand_xtype(:) = 0
+  cand_fileid(:) = 0; cand_nlev(:) = 0; cand_xtype(:) = 0; cand_ndims(:) = 0
   if (spread_mype == 0) then
     do f = 1, nfiles_per_ens
       call check(nf90_open(trim(filenames(f, 1)), nf90_nowrite, ncid))
@@ -224,6 +210,7 @@ subroutine read_gfsens_multimember_(sgrid, xx, filenames, npe, mype)
           cand_fileid(i) = f
           call check(nf90_inquire_variable(ncid, var_id, xtype=xtype, ndims=ndim, dimids=dimids))
           cand_xtype(i) = xtype
+          cand_ndims(i) = ndim
           if (ndim == 4) then
             call check(nf90_inquire_dimension(ncid, dimids(3), len=dimlen))
             cand_nlev(i) = dimlen
@@ -243,6 +230,7 @@ subroutine read_gfsens_multimember_(sgrid, xx, filenames, npe, mype)
   call MPI_Bcast(cand_fileid, n_cand_vars, MPI_INTEGER, 0, spread_comm, ierr)
   call MPI_Bcast(cand_nlev,   n_cand_vars, MPI_INTEGER, 0, spread_comm, ierr)
   call MPI_Bcast(cand_xtype,  n_cand_vars, MPI_INTEGER, 0, spread_comm, ierr)
+  call MPI_Bcast(cand_ndims,  n_cand_vars, MPI_INTEGER, 0, spread_comm, ierr)
   call MPI_Comm_free(spread_comm, ierr)
 
   ! Filter to found variables (or abort if a required variable is missing; zero unmapped 2D vars like stl/sti)
@@ -265,7 +253,7 @@ subroutine read_gfsens_multimember_(sgrid, xx, filenames, npe, mype)
 
   ! Group variables by file index (1..nfiles_per_ens) for clean sequential file grouping
   allocate(bundle_vars(nvars), varnames(nvars), bundle_is_2d(nvars), bundle_true_idx(nvars))
-  allocate(var_fileid(nvars), nlevpervar(nvars), nc_vartype(nvars), VarToVarMap(nvars))
+  allocate(var_fileid(nvars), var_ndims(nvars), nlevpervar(nvars), nc_vartype(nvars), VarToVarMap(nvars))
 
   v = 0
   do f = 1, nfiles_per_ens
@@ -277,15 +265,20 @@ subroutine read_gfsens_multimember_(sgrid, xx, filenames, npe, mype)
         bundle_is_2d(v)    = cand_is_2d(i)
         bundle_true_idx(v) = cand_true_idx(i)
         var_fileid(v)      = f
+        var_ndims(v)       = cand_ndims(i)
         nlevpervar(v)      = cand_nlev(i)
         nc_vartype(v)      = cand_xtype(i)
         VarToVarMap(v)     = v
       endif
     enddo
   enddo
-  deallocate(cand_gsi_names, cand_file_names, cand_is_2d, cand_true_idx, cand_fileid, cand_nlev, cand_xtype)
+  deallocate(cand_gsi_names, cand_file_names, cand_is_2d, cand_true_idx, &
+             cand_fileid, cand_nlev, cand_xtype, cand_ndims)
 
   ! 4. Choose number of concurrent member reader groups (n_groups)
+  !    Avoid "wasted tail groups": e.g., for ens_count=40 on 384 ranks, 8 groups (5 passes x 8,
+  !    48 ranks/group) beats 9 groups (4 passes x 9 + 1 pass x 4, 42 ranks/group) because both
+  !    take 5 passes while 8 groups gives 6 extra ranks to every member group!
   nlvl2d = 0; nlvl3d_small = 0; nlvl3d = 0
   do v = 1, nvars
     if (nlevpervar(v) > 10) then
@@ -298,45 +291,65 @@ subroutine read_gfsens_multimember_(sgrid, xx, filenames, npe, mype)
   enddo
   min_ranks_per_member = nlvl2d + nlvl3d_small + nlvl3d
 
-  ! Aim for ~32-48 ranks per member group (e.g., 8 concurrent members x 48 ranks on 384 PEs)
-  ! while never exceeding ens_count or dropping below min_ranks_per_member.
-  target_groups = max(1, min(ens_count, npe / max(min_ranks_per_member, nlvl2d + nlvl3d_small + 4 * max(1, nlvl3d))))
-  ! Also allow up to 8-10 groups if 3 ranks per 3D var fits (e.g., 1 + 3*10 = 31 ranks/group -> up to 10-12 groups)
-  if (target_groups < min(8, ens_count) .and. npe / min(8, ens_count) >= nlvl2d + nlvl3d_small + 3 * max(1, nlvl3d)) then
-    target_groups = min(8, ens_count)
-  endif
-  n_groups = max(1, min(ens_count, target_groups))
+  ! Allow ~3+ ranks per 3D variable (e.g., up to 10-12 groups on 384 PEs; for ens_count=40,
+  ! 384 / 31 = 12 -> n_passes_est = ceil(40/10) = 4 -> n_groups = 10 groups x 38 ranks/group!)
+  target_groups = max(1, min(ens_count, npe / max(min_ranks_per_member, &
+                             nlvl2d + nlvl3d_small + 3 * max(1, nlvl3d))))
+  ! Snap target_groups down to ceil(ens_count / n_passes_est) so every pass is balanced
+  ! and ranks_per_group is maximized for that pass count
+  n_passes_est    = (ens_count + target_groups - 1) / target_groups
+  n_groups        = max(1, min(ens_count, (ens_count + n_passes_est - 1) / n_passes_est))
   ranks_per_group = npe / n_groups
 
-  my_group      = spread_mype / ranks_per_group   ! 0 .. n_groups-1 (or >= n_groups for remainder ranks)
+  my_group      = spread_mype / ranks_per_group
   my_group_rank = modulo(spread_mype, ranks_per_group)
 
-  ! 5. Compute intra-group work distribution identically on all ranks (no MPI needed!)
+  ! 5. Compute intra-group work distribution using ALL remainder ranks in each group
+  !    while keeping (ugrd, vgrd) and (tmp, spfh) strictly level-aligned!
   allocate(grp_fileid(ranks_per_group), grp_varname(ranks_per_group))
   allocate(grp_lvlbegin(ranks_per_group), grp_lvlend(ranks_per_group), grp_nlev(0:ranks_per_group-1))
 
-  call distribute_io_work(ranks_per_group, nvars, varnames, int(nlevpervar), var_fileid, &
-                          grp_fileid, grp_varname, grp_lvlbegin, grp_lvlend, grp_nlev)
+  call distribute_io_work_paired(ranks_per_group, nvars, varnames, int(nlevpervar), var_fileid, &
+                                 grp_fileid, grp_varname, grp_lvlbegin, grp_lvlend, grp_nlev)
 
+  ! Record owning group-rank (0..ranks_per_group-1) for every (variable, file_level)
   ntotallev_one = sum(nlevpervar)
-  allocate(BaseLevelToGroupRank(ntotallev_one), BaseLevelToVar(ntotallev_one), BaseLevelToLev(ntotallev_one))
-
-  l = 1
+  allocate(owner_rank_for_var_lev(nvars, maxval(nlevpervar)))
+  owner_rank_for_var_lev(:,:) = -1
   do i = 0, ranks_per_group - 1
-    do k = 1, grp_nlev(i)
-      BaseLevelToGroupRank(l) = i
-      l = l + 1
-    enddo
+    if (grp_fileid(i+1) > 0 .and. grp_nlev(i) > 0) then
+      do v = 1, nvars
+        if (var_fileid(v) == grp_fileid(i+1) .and. &
+            trim(varnames(v)) == trim(adjustl(grp_varname(i+1)))) then
+          do k = grp_lvlbegin(i+1), grp_lvlend(i+1)
+            owner_rank_for_var_lev(v, k) = i
+          enddo
+          exit
+        endif
+      enddo
+    endif
   enddo
 
+  ! Build fast-first scatter variable ordering so fast 2D & uncoupled scalar 3D fields
+  ! scatter over MPI while coupled/dense 3D fields (spfh, tmp, ugrd, vgrd) finish!
+  allocate(scatter_var_order(nvars))
+  call build_fast_first_scatter_order(nvars, varnames, int(nlevpervar), scatter_var_order)
+
+  allocate(BaseLevelToGroupRank(ntotallev_one), BaseLevelToVar(ntotallev_one), BaseLevelToLev(ntotallev_one))
+  allocate(var_base_offset(nvars))
+
   l = 1
-  do v = 1, nvars
+  do sv = 1, nvars
+    v = scatter_var_order(sv)
+    var_base_offset(v) = l - 1
     do k = 1, nlevpervar(v)
-      BaseLevelToVar(l) = v
-      BaseLevelToLev(l) = nlevpervar(v) - k + 1  ! Vertical flip for GSI bottom-to-top convention
+      BaseLevelToGroupRank(l) = owner_rank_for_var_lev(v, k)
+      BaseLevelToVar(l)       = v
+      BaseLevelToLev(l)       = nlevpervar(v) - k + 1  ! Vertical flip for GSI bottom-to-top
       l = l + 1
     enddo
   enddo
+  deallocate(owner_rank_for_var_lev, scatter_var_order)
 
   ! Extract this rank's assignment within its member group
   if (my_group < n_groups) then
@@ -355,10 +368,12 @@ subroutine read_gfsens_multimember_(sgrid, xx, filenames, npe, mype)
   deallocate(grp_fileid, grp_varname, grp_lvlbegin, grp_lvlend, grp_nlev)
 
   mype_vartype = -1
+  mype_ndims   = 0
   if (mype_fileid > 0) then
     do v = 1, nvars
       if (var_fileid(v) == mype_fileid .and. trim(varnames(v)) == trim(adjustl(mype_varname))) then
         mype_vartype = nc_vartype(v)
+        mype_ndims   = var_ndims(v)
         exit
       endif
     enddo
@@ -379,19 +394,20 @@ subroutine read_gfsens_multimember_(sgrid, xx, filenames, npe, mype)
   partner_uv_world = MPI_PROC_NULL
   if (mype_fileid > 0) then
     if (trim(mype_varname) == 'tmp' .and. file_idx_q > 0) then
-      l_counter = sum(nlevpervar(1:file_idx_q-1)) + mype_lbegin
+      l_counter = var_base_offset(file_idx_q) + mype_lbegin
       partner_tq_world = spread_to_world(my_group * ranks_per_group + BaseLevelToGroupRank(l_counter))
     elseif (trim(mype_varname) == 'spfh' .and. file_idx_t > 0) then
-      l_counter = sum(nlevpervar(1:file_idx_t-1)) + mype_lbegin
+      l_counter = var_base_offset(file_idx_t) + mype_lbegin
       partner_tq_world = spread_to_world(my_group * ranks_per_group + BaseLevelToGroupRank(l_counter))
     elseif (trim(mype_varname) == 'ugrd' .and. file_idx_v > 0) then
-      l_counter = sum(nlevpervar(1:file_idx_v-1)) + mype_lbegin
+      l_counter = var_base_offset(file_idx_v) + mype_lbegin
       partner_uv_world = spread_to_world(my_group * ranks_per_group + BaseLevelToGroupRank(l_counter))
     elseif (trim(mype_varname) == 'vgrd' .and. file_idx_u > 0) then
-      l_counter = sum(nlevpervar(1:file_idx_u-1)) + mype_lbegin
+      l_counter = var_base_offset(file_idx_u) + mype_lbegin
       partner_uv_world = spread_to_world(my_group * ranks_per_group + BaseLevelToGroupRank(l_counter))
     endif
   endif
+  deallocate(var_base_offset)
 
   ! 7. Pre-allocate all read, transpose, and partner exchange workspaces ONCE
   allocate(clons(sgrid%nlon), slons(sgrid%nlon))
@@ -437,18 +453,46 @@ subroutine read_gfsens_multimember_(sgrid, xx, filenames, npe, mype)
       iens = pass_base + my_group
       tb2 = MPI_Wtime()
 
-      call check(nf90_open(trim(filenames(mype_fileid, iens)), nf90_nowrite, ncid))
-      call check(nf90_inq_varid(ncid, trim(adjustl(mype_varname)), var_id))
-
-      starts = [1, 1, mype_lbegin, 1]
-      counts = [sgrid%nlon, sgrid%nlat-2, mype_nlev, 1]
-
-      if (mype_vartype == NF90_FLOAT .or. (mype_vartype == NF90_DOUBLE .and. r_kind == c_float)) then
-        call check(nf90_get_var(ncid, var_id, d4r4(:,:,mype_lbegin:mype_lend), start=starts, count=counts))
-      else
-        call check(nf90_get_var(ncid, var_id, d4r8(:,:,mype_lbegin:mype_lend), start=starts, count=counts))
+      raw_rc = 1
+      ! Fast path: 3D float32 slab-chunked deflated dataset -> sequential raw chunk reads + 8-thread OpenMP zlib
+      if (mype_vartype == NF90_FLOAT .and. mype_nlev > 1) then
+        raw_rc = read_deflated_3d_slabs_c( &
+                   trim(filenames(mype_fileid, iens)) // c_null_char, &
+                   trim(adjustl(mype_varname)) // c_null_char, &
+                   int(sgrid%nlon, c_int), int(sgrid%nlat - 2, c_int), &
+                   int(mype_lbegin, c_int), int(mype_lend, c_int), &
+                   d4r4(1, 1, mype_lbegin))
+        if (raw_rc < 0) then
+          call die(myname_, 'H5Dread_chunk error reading '//trim(mype_varname), raw_rc)
+        endif
       endif
-      call check(nf90_close(ncid))
+
+      ! Fallback path: 2D variables (e.g., pressfc), contiguous/uncompressed variables, or NF90_DOUBLE
+      if (raw_rc /= 0) then
+        call check(nf90_open(trim(filenames(mype_fileid, iens)), nf90_nowrite, ncid))
+        call check(nf90_inq_varid(ncid, trim(adjustl(mype_varname)), var_id))
+
+        if (mype_ndims == 2) then
+          starts(1:2) = [1, 1]
+          counts(1:2) = [sgrid%nlon, sgrid%nlat-2]
+        elseif (mype_ndims == 3) then
+          ! Either (x, y, time=1) where mype_lbegin==1 and mype_nlev==1, or static 3D (x, y, z)
+          starts(1:3) = [1, 1, mype_lbegin]
+          counts(1:3) = [sgrid%nlon, sgrid%nlat-2, mype_nlev]
+        else
+          starts(1:4) = [1, 1, mype_lbegin, 1]
+          counts(1:4) = [sgrid%nlon, sgrid%nlat-2, mype_nlev, 1]
+        endif
+
+        if (mype_vartype == NF90_FLOAT .or. (mype_vartype == NF90_DOUBLE .and. r_kind == c_float)) then
+          call check(nf90_get_var(ncid, var_id, d4r4(:,:,mype_lbegin:mype_lend), &
+                                  start=starts(1:mype_ndims), count=counts(1:mype_ndims)))
+        else
+          call check(nf90_get_var(ncid, var_id, d4r8(:,:,mype_lbegin:mype_lend), &
+                                  start=starts(1:mype_ndims), count=counts(1:mype_ndims)))
+        endif
+        call check(nf90_close(ncid))
+      endif
 
       te2 = MPI_Wtime()
       times(2) = times(2) + (te2 - tb2)
@@ -569,6 +613,8 @@ subroutine read_gfsens_multimember_(sgrid, xx, filenames, npe, mype)
           enddo
           !$omp end parallel do
         endif
+      else
+        call die(myname_, 'Pre-scatter transpose/poles only implemented for NF90_FLOAT ensemble files', mype_vartype)
       endif
 
       te3 = MPI_Wtime()
@@ -623,14 +669,15 @@ subroutine read_gfsens_multimember_(sgrid, xx, filenames, npe, mype)
   if (allocated(q_chunk_r4)) deallocate(q_chunk_r4)
   if (allocated(uv_send_r4)) deallocate(uv_send_r4, uv_recv_r4)
   deallocate(clons, slons, spread_to_world)
-  deallocate(bundle_vars, varnames, bundle_is_2d, bundle_true_idx, var_fileid, nlevpervar, nc_vartype, VarToVarMap)
+  deallocate(varnames, var_fileid, var_ndims, nlevpervar, nc_vartype, VarToVarMap)
+  deallocate(bundle_vars, bundle_is_2d, bundle_true_idx)
   deallocate(BaseLevelToGroupRank, BaseLevelToVar, BaseLevelToLev)
   deallocate(PassLevelToMember, PassLevelToProc, PassLevelToVar, PassLevelToLev)
 
   te5 = MPI_Wtime()
   times(5) = te5 - tb5
   call MPI_Reduce(times, walltime, size(times), MPI_DOUBLE_PRECISION, MPI_MAX, 0, gsi_mpi_comm_world, ierr)
-  if (mype == 0) write(*,'(A,6F12.6)') 'read_gfsens_new_: Walltime ', walltime, sum(walltime(1:4))
+  if (mype == 0) write(*,'(A,6F12.6)') 'read_gfsens_multimember: Walltime ', walltime, sum(walltime(1:4))
 
   contains
 
@@ -671,126 +718,6 @@ subroutine read_gfsens_multimember_(sgrid, xx, filenames, npe, mype)
     end if
   end subroutine check
 
-  subroutine distribute_io_work(npes, total_vars, var_names_in, var_nz_in, var_fileid_in, &
-                                out_fileid, out_varname, out_lvlbegin, out_lvlend, out_nlev)
-    implicit none
-
-    ! --- Inputs ---
-    integer, intent(in) :: npes, total_vars
-    character(len=*), intent(in) :: var_names_in(total_vars)
-    integer, intent(in) :: var_nz_in(total_vars)
-    integer, intent(in) :: var_fileid_in(total_vars)
-
-    ! --- Outputs ---
-    ! Sized exactly to the number of MPI ranks (1 to npes)
-    integer, intent(out) :: out_fileid(npes)
-    character(len=72), intent(out) :: out_varname(npes)
-    integer, intent(out) :: out_lvlbegin(npes)
-    integer, intent(out) :: out_lvlend(npes)
-    integer, intent(out) :: out_nlev(0:npes-1)
-
-    ! --- Locals ---
-    integer :: nlvl2d, nlvl3d, nlvl3d_small, nlvlcore
-    integer, allocatable :: nlvl3d_list(:)
-    integer :: i, k, nn, n3d, nz, mynlvl3d
-
-    ! Initialize outputs to handle ranks that receive no work
-    out_fileid = 0
-    out_varname = ""
-    out_lvlbegin = 0
-    out_lvlend = 0
-    out_nlev = 0
-
-    ! Count levels and categorize variables
-    nlvl2d = 0; nlvl3d = 0; nlvl3d_small = 0
-    do i = 1, total_vars
-      if (var_nz_in(i) > 1) then
-        if (var_nz_in(i) <= 10) then
-          nlvl3d_small = nlvl3d_small + var_nz_in(i)
-        else
-          nlvl3d = nlvl3d + 1
-        endif
-      else
-        nlvl2d = nlvl2d + 1
-      endif
-    enddo
-
-    ! Calculate cores per large 3D field
-    if (nlvl3d > 0) then
-      allocate(nlvl3d_list(nlvl3d))
-      nlvlcore = (npes - nlvl2d - nlvl3d_small) / nlvl3d
-      nlvl3d_list = nlvlcore
-
-      ! Intentionally do NOT distribute the remainder cores. 
-      ! By leaving the remainder cores completely idle, we guarantee 
-      ! that every large 3D variable chunk perfectly aligns, allowing 
-      ! safe point-to-point MPI transfers between variables.
-      !nlvlcore = (npes - nlvl2d - nlvl3d_small) - (nlvl3d * nlvlcore)
-      !if (nlvlcore > 0) then
-      !  do k = 1, nlvlcore
-      !    nlvl3d_list(k) = nlvl3d_list(k) + 1
-      !  enddo
-      !endif
-    endif
-
-    ! Assign levels to ranks
-    nn = 0; n3d = 0
-    do i = 1, total_vars
-      nz = var_nz_in(i)
-      if (nz > 10) then
-        ! Distributed large 3D field
-        n3d = n3d + 1
-        mynlvl3d = min(nlvl3d_list(n3d), nz)
-        nlvlcore = nz / mynlvl3d
-
-        do k = 1, mynlvl3d
-          nn = nn + 1
-          if (nn > npes) exit
-
-          out_varname(nn) = trim(var_names_in(i))
-          out_fileid(nn)  = var_fileid_in(i)
-
-          if (k == 1) then
-            out_lvlbegin(nn) = 1
-          else
-            out_lvlbegin(nn) = out_lvlend(nn-1) + 1
-          endif
-
-          out_lvlend(nn) = out_lvlbegin(nn) + nlvlcore - 1
-          if (k <= (nz - nlvlcore * mynlvl3d)) out_lvlend(nn) = out_lvlend(nn) + 1
-        enddo
-      else
-        ! 2D field or small 3D field (assigned 1 level per rank)
-        do k = 1, nz
-          nn = nn + 1
-          if (nn > npes) exit
-          out_varname(nn) = trim(var_names_in(i))
-          out_fileid(nn)  = var_fileid_in(i)
-          out_lvlbegin(nn) = k
-          out_lvlend(nn)   = k
-        enddo
-      endif
-    enddo
-
-    ! Calculate final array of level counts assigned to each rank (0-indexed for JEDI standard)
-    do k = 1, npes
-      if (out_lvlend(k) > 0 .and. out_lvlbegin(k) > 0) then
-        out_nlev(k-1) = out_lvlend(k) - out_lvlbegin(k) + 1
-      endif
-    enddo
-
-    !if(mype==0) then
-    !  write(6,'(2a5,2x,a45,2a10)') "core","fid","varname","lvlbegin","lvlend"
-    !  do k=1,npes
-    !     write(6,'(2I5,2x,a45,2I10)') k,out_fileid(k),trim(out_varname(k)),out_lvlbegin(k),out_lvlend(k)
-    !  enddo
-    !  write(6,*) "======================================================================="
-    !endif
-
-    if (allocated(nlvl3d_list)) deallocate(nlvl3d_list)
-
-  end subroutine distribute_io_work
-
   ! Compute cos and sin of GFS Gaussian grid longitudes (uniformly spaced).
   ! GFS Gaussian grids have nlon equally spaced longitudes starting at 0 deg:
   !   lon(j) = (j-1) * 360 / nlon  degrees  =>  radians = (j-1) * 2*pi / nlon
@@ -808,6 +735,201 @@ subroutine read_gfsens_multimember_(sgrid, xx, filenames, npe, mype)
         slons(j) = sin(real(j-1) * dlon)
      enddo
   end subroutine compute_loncs_nc_
+
+  !---------------------------------------------------------------------------
+  ! Assign all available ranks in a member group without leaving remainder
+  ! ranks idle, while guaranteeing:
+  !   1. (ugrd, vgrd) receive identical rank counts -> exact 1:1 level alignment
+  !   2. (tmp,  spfh) receive identical rank counts -> exact 1:1 level alignment
+  !   3. Dense high-entropy 3D fields (ugrd/vgrd, tmp/spfh, o3mr, clwmr, icmr)
+  !      receive extra ranks ahead of sparse hydrometeors (snmr, rwmr, grle).
+  subroutine distribute_io_work_paired(npes, total_vars, var_names_in, var_nz_in, var_fileid_in, &
+                                       out_fileid, out_varname, out_lvlbegin, out_lvlend, out_nlev)
+    implicit none
+    integer,          intent(in)  :: npes, total_vars
+    character(len=*), intent(in)  :: var_names_in(total_vars)
+    integer,          intent(in)  :: var_nz_in(total_vars), var_fileid_in(total_vars)
+    integer,          intent(out) :: out_fileid(npes), out_lvlbegin(npes), out_lvlend(npes)
+    character(len=72),intent(out) :: out_varname(npes)
+    integer(kind=4),  intent(out) :: out_nlev(0:npes-1)
+
+    integer :: nlvl2d, nlvl3d, nlvl3d_small, base_cores, rem_cores, prev_rem
+    integer :: i, k, nn, nz, my_cores, per_rank
+    integer :: idx3d_u, idx3d_v, idx3d_t, idx3d_q
+    integer, allocatable :: cores_for_var(:), is_large_3d(:), single_prio(:)
+    character(len=32) :: vname
+
+    out_fileid = 0; out_varname = ""; out_lvlbegin = 0; out_lvlend = 0; out_nlev = 0
+    allocate(cores_for_var(total_vars), is_large_3d(total_vars))
+    cores_for_var(:) = 0; is_large_3d(:) = 0
+
+    nlvl2d = 0; nlvl3d = 0; nlvl3d_small = 0
+    idx3d_u = 0; idx3d_v = 0; idx3d_t = 0; idx3d_q = 0
+
+    do i = 1, total_vars
+      if (var_nz_in(i) > 10) then
+        nlvl3d = nlvl3d + 1
+        is_large_3d(i) = 1
+        vname = trim(adjustl(var_names_in(i)))
+        if (vname == 'ugrd') idx3d_u = i
+        if (vname == 'vgrd') idx3d_v = i
+        if (vname == 'tmp')  idx3d_t = i
+        if (vname == 'spfh') idx3d_q = i
+      elseif (var_nz_in(i) > 1) then
+        nlvl3d_small = nlvl3d_small + var_nz_in(i)
+      else
+        nlvl2d = nlvl2d + 1
+      endif
+    enddo
+
+    if (npes < nlvl2d + nlvl3d_small + nlvl3d) then
+      call die('distribute_io_work_paired', 'npes smaller than minimum required ranks per group', npes)
+    endif
+
+    if (nlvl3d > 0) then
+      base_cores = (npes - nlvl2d - nlvl3d_small) / nlvl3d
+      rem_cores  = (npes - nlvl2d - nlvl3d_small) - (nlvl3d * base_cores)
+
+      do i = 1, total_vars
+        if (is_large_3d(i) == 1) cores_for_var(i) = min(base_cores, var_nz_in(i))
+      enddo
+
+      ! Build priority list of non-paired large 3D fields (densest fields first)
+      allocate(single_prio(total_vars))
+      nn = 0
+      ! Pass A: dense ozone & cloud water/ice
+      do i = 1, total_vars
+        if (is_large_3d(i) == 1 .and. i /= idx3d_u .and. i /= idx3d_v .and. &
+            i /= idx3d_t .and. i /= idx3d_q) then
+          vname = trim(adjustl(var_names_in(i)))
+          if (vname == 'o3mr' .or. vname == 'clwmr' .or. vname == 'icmr') then
+            nn = nn + 1; single_prio(nn) = i
+          endif
+        endif
+      enddo
+      ! Pass B: any other uncoupled 3D fields (hydrometeors, etc.)
+      do i = 1, total_vars
+        if (is_large_3d(i) == 1 .and. i /= idx3d_u .and. i /= idx3d_v .and. &
+            i /= idx3d_t .and. i /= idx3d_q) then
+          if (.not. any(single_prio(1:nn) == i)) then
+            nn = nn + 1; single_prio(nn) = i
+          endif
+        endif
+      enddo
+
+      ! Distribute remainder cores round-robin: coupled pairs first (2 cores at a time),
+      ! then uncoupled 3D fields in density priority order
+      do while (rem_cores > 0)
+        prev_rem = rem_cores
+        if (rem_cores >= 2 .and. idx3d_u > 0 .and. idx3d_v > 0 .and. &
+            cores_for_var(idx3d_u) < var_nz_in(idx3d_u)) then
+          cores_for_var(idx3d_u) = cores_for_var(idx3d_u) + 1
+          cores_for_var(idx3d_v) = cores_for_var(idx3d_v) + 1
+          rem_cores = rem_cores - 2
+        endif
+        if (rem_cores >= 2 .and. idx3d_t > 0 .and. idx3d_q > 0 .and. &
+            cores_for_var(idx3d_t) < var_nz_in(idx3d_t)) then
+          cores_for_var(idx3d_t) = cores_for_var(idx3d_t) + 1
+          cores_for_var(idx3d_q) = cores_for_var(idx3d_q) + 1
+          rem_cores = rem_cores - 2
+        endif
+        do k = 1, nn
+          if (rem_cores <= 0) exit
+          i = single_prio(k)
+          if (cores_for_var(i) < var_nz_in(i)) then
+            cores_for_var(i) = cores_for_var(i) + 1
+            rem_cores = rem_cores - 1
+          endif
+        enddo
+        if (rem_cores == prev_rem) exit ! <-- Guaranteed termination if no variable could accept remaining core(s)
+      enddo
+      deallocate(single_prio)
+    endif
+
+    ! Populate per-rank assignments
+    nn = 0
+    do i = 1, total_vars
+      nz = var_nz_in(i)
+      if (is_large_3d(i) == 1) then
+        my_cores = cores_for_var(i)
+        per_rank = nz / my_cores
+        do k = 1, my_cores
+          nn = nn + 1
+          if (nn > npes) exit
+          out_varname(nn) = trim(var_names_in(i))
+          out_fileid(nn)  = var_fileid_in(i)
+          if (k == 1) then
+            out_lvlbegin(nn) = 1
+          else
+            out_lvlbegin(nn) = out_lvlend(nn-1) + 1
+          endif
+          out_lvlend(nn) = out_lvlbegin(nn) + per_rank - 1
+          if (k <= (nz - per_rank * my_cores)) out_lvlend(nn) = out_lvlend(nn) + 1
+        enddo
+      else
+        do k = 1, nz
+          nn = nn + 1
+          if (nn > npes) exit
+          out_varname(nn)  = trim(var_names_in(i))
+          out_fileid(nn)   = var_fileid_in(i)
+          out_lvlbegin(nn) = k
+          out_lvlend(nn)   = k
+        enddo
+      endif
+    enddo
+
+    do k = 1, npes
+      if (out_lvlend(k) > 0 .and. out_lvlbegin(k) > 0) then
+        out_nlev(k-1) = int(out_lvlend(k) - out_lvlbegin(k) + 1, 4)
+      endif
+    enddo
+
+    deallocate(cores_for_var, is_large_3d)
+  end subroutine distribute_io_work_paired
+
+  !---------------------------------------------------------------------------
+  ! Order variables for MPI scattering from earliest-ready to latest-ready:
+  !   Tier 1: 2D / small fields (nz <= 10, e.g. pressfc)
+  !   Tier 2: Sparse hydrometeors (grle, snmr, rwmr, icmr, clwmr)
+  !   Tier 3: Other uncoupled 3D scalars (o3mr, etc.)
+  !   Tier 4: spfh (ready right after MPI_Send to tmp)
+  !   Tier 5: tmp, ugrd, vgrd (require partner exchange + Tv / vector pole math)
+  subroutine build_fast_first_scatter_order(total_vars, var_names_in, var_nz_in, order_out)
+    implicit none
+    integer,          intent(in)  :: total_vars
+    character(len=*), intent(in)  :: var_names_in(total_vars)
+    integer,          intent(in)  :: var_nz_in(total_vars)
+    integer,          intent(out) :: order_out(total_vars)
+
+    integer :: tier(total_vars), i, t, pos
+    character(len=32) :: vname
+
+    do i = 1, total_vars
+      vname = trim(adjustl(var_names_in(i)))
+      if (var_nz_in(i) <= 10) then
+        tier(i) = 1
+      elseif (vname == 'grle' .or. vname == 'snmr' .or. vname == 'rwmr' .or. &
+              vname == 'icmr' .or. vname == 'clwmr') then
+        tier(i) = 2
+      elseif (vname == 'spfh') then
+        tier(i) = 4
+      elseif (vname == 'tmp' .or. vname == 'ugrd' .or. vname == 'vgrd') then
+        tier(i) = 5
+      else
+        tier(i) = 3
+      endif
+    enddo
+
+    pos = 0
+    do t = 1, 5
+      do i = 1, total_vars
+        if (tier(i) == t) then
+          pos = pos + 1
+          order_out(pos) = i
+        endif
+      enddo
+    enddo
+  end subroutine build_fast_first_scatter_order
 
 end subroutine read_gfsens_multimember_
 
