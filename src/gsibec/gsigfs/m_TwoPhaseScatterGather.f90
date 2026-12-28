@@ -34,8 +34,6 @@ module TwoPhaseScatterGather_JEDIGlobal
     logical :: lalloc = .false.
     integer, allocatable :: sendcounts_phase1(:), senddispls_phase1(:)
     integer, allocatable :: sendcounts_phase2(:), senddispls_phase2(:)
-    integer :: vec_r4, localvec_r4
-    integer :: vec_r8, localvec_r8
   endtype scatter_t
 
   type :: gather_t
@@ -63,6 +61,11 @@ module TwoPhaseScatterGather_JEDIGlobal
     ! Per-owner counts, displacements and MPI datatypes (created lazily in Phase1)
     type(scatter_t), allocatable :: TwoPhaseScatter(:)
     type(gather_t), allocatable  :: TwoPhaseGather(:)
+
+    integer :: scatter_vec_r4 = MPI_DATATYPE_NULL, scatter_localvec_r4 = MPI_DATATYPE_NULL
+    integer :: scatter_vec_r8 = MPI_DATATYPE_NULL, scatter_localvec_r8 = MPI_DATATYPE_NULL
+    !integer :: gather_vec_r4  = MPI_DATATYPE_NULL, gather_localvec_r4  = MPI_DATATYPE_NULL
+    !integer :: gather_vec_r8  = MPI_DATATYPE_NULL, gather_localvec_r8  = MPI_DATATYPE_NULL
 
     ! Dedicated Scatter Workspaces
     real(kind=4), allocatable :: scatter_workspace_r4(:,:,:)
@@ -188,15 +191,16 @@ contains
     ! ----------------------
     if (.not. allocated(decomp%TwoPhaseScatter)) allocate(decomp%TwoPhaseScatter(0:npes-1))
 
+    ! Initialize shared scatter MPI Datatype handles to NULL
+    decomp%scatter_localvec_r4 = MPI_DATATYPE_NULL
+    decomp%scatter_localvec_r8 = MPI_DATATYPE_NULL
+    decomp%scatter_vec_r4      = MPI_DATATYPE_NULL
+    decomp%scatter_vec_r8      = MPI_DATATYPE_NULL
+
     ! Initialize all MPI Datatype handles to NULL
     ! (Guarantees safe datatype creation and teardown checks)
     ! -------------------------------------------------------
     do r = 0, npes-1
-      ! Scatter handles
-      decomp%TwoPhaseScatter(r)%localvec_r4 = MPI_DATATYPE_NULL
-      decomp%TwoPhaseScatter(r)%localvec_r8 = MPI_DATATYPE_NULL
-      decomp%TwoPhaseScatter(r)%vec_r4      = MPI_DATATYPE_NULL
-      decomp%TwoPhaseScatter(r)%vec_r8      = MPI_DATATYPE_NULL
       decomp%TwoPhaseScatter(r)%lalloc      = .false.
     enddo
 
@@ -233,6 +237,30 @@ contains
     myrow = decomp%NSindex
     mycol = decomp%EWindex
 
+    ! Create the 4 strided Phase-2 datatypes ONCE per rank (independent of owner r!)
+    lb = 0; extent = 4
+    call MPI_Type_vector(decomp%NumColsPerRank(mycol), 1, decomp%globalsizes(1), MPI_REAL, temptype, ierr)
+    call MPI_Type_create_resized(temptype, lb, extent, decomp%scatter_vec_r4, ierr)
+    call MPI_Type_commit(decomp%scatter_vec_r4, ierr)
+    call MPI_Type_free(temptype, ierr)
+
+    call MPI_Type_vector(decomp%NumColsPerRank(mycol), 1, decomp%localsizes(1), MPI_REAL, temptype, ierr)
+    call MPI_Type_create_resized(temptype, lb, extent, decomp%scatter_localvec_r4, ierr)
+    call MPI_Type_commit(decomp%scatter_localvec_r4, ierr)
+    call MPI_Type_free(temptype, ierr)
+
+    lb = 0; extent = 8
+    call MPI_Type_vector(decomp%NumColsPerRank(mycol), 1, decomp%globalsizes(1), MPI_DOUBLE_PRECISION, temptype, ierr)
+    call MPI_Type_create_resized(temptype, lb, extent, decomp%scatter_vec_r8, ierr)
+    call MPI_Type_commit(decomp%scatter_vec_r8, ierr)
+    call MPI_Type_free(temptype, ierr)
+
+    call MPI_Type_vector(decomp%NumColsPerRank(mycol), 1, decomp%localsizes(1), MPI_DOUBLE_PRECISION, temptype, ierr)
+    call MPI_Type_create_resized(temptype, lb, extent, decomp%scatter_localvec_r8, ierr)
+    call MPI_Type_commit(decomp%scatter_localvec_r8, ierr)
+    call MPI_Type_free(temptype, ierr)
+
+    ! Per-owner Phase 1 & 2 Counts/Displacements
     do r = 0, npes-1
       associate(ts => decomp%TwoPhaseScatter(r))
         ! --- Phase 1 & 2 Counts/Displacements ---
@@ -252,37 +280,6 @@ contains
           ts%senddispls_phase2(row) = (decomp%ibegin(row) - 1)
         enddo
         ts%lalloc = .true.
-
-        ! --- Datatypes ---
-        if (myrow == decomp%MyRowGlobal(r)) then
-          ! vec_r4
-          lb=0; extent=4
-          call MPI_Type_vector(decomp%NumColsPerRank(mycol), 1, decomp%globalsizes(1), MPI_REAL, temptype, ierr)
-          call MPI_Type_create_resized(temptype, lb, extent, ts%vec_r4, ierr)
-          call MPI_Type_commit(ts%vec_r4, ierr)
-          call MPI_Type_free(temptype, ierr)
-          
-          ! vec_r8
-          lb=0; extent=8
-          call MPI_Type_vector(decomp%NumColsPerRank(mycol), 1, decomp%globalsizes(1), MPI_DOUBLE_PRECISION, temptype, ierr)
-          call MPI_Type_create_resized(temptype, lb, extent, ts%vec_r8, ierr)
-          call MPI_Type_commit(ts%vec_r8, ierr)
-          call MPI_Type_free(temptype, ierr)
-        endif
-
-        ! localvec_r4
-        lb=0; extent=4
-        call MPI_Type_vector(decomp%NumColsPerRank(mycol), 1, decomp%localsizes(1), MPI_REAL, temptype, ierr)
-        call MPI_Type_create_resized(temptype, lb, extent, ts%localvec_r4, ierr)
-        call MPI_Type_commit(ts%localvec_r4, ierr)
-        call MPI_Type_free(temptype, ierr)
-
-        ! localvec_r8
-        lb=0; extent=8
-        call MPI_Type_vector(decomp%NumColsPerRank(mycol), 1, decomp%localsizes(1), MPI_DOUBLE_PRECISION, temptype, ierr)
-        call MPI_Type_create_resized(temptype, lb, extent, ts%localvec_r8, ierr)
-        call MPI_Type_commit(ts%localvec_r8, ierr)
-        call MPI_Type_free(temptype, ierr)
       end associate
     enddo
 
@@ -501,6 +498,24 @@ contains
     type(twophase_decomp), target, asynchronous, intent(inout) :: decomp
     integer :: r, ierr
 
+    ! Free shared Phase-2 datatypes once
+    if (decomp%scatter_localvec_r4 /= MPI_DATATYPE_NULL) then
+      call MPI_Type_free(decomp%scatter_localvec_r4, ierr)
+      decomp%scatter_localvec_r4 = MPI_DATATYPE_NULL
+    endif
+    if (decomp%scatter_localvec_r8 /= MPI_DATATYPE_NULL) then
+      call MPI_Type_free(decomp%scatter_localvec_r8, ierr)
+      decomp%scatter_localvec_r8 = MPI_DATATYPE_NULL
+    endif
+    if (decomp%scatter_vec_r4 /= MPI_DATATYPE_NULL) then
+      call MPI_Type_free(decomp%scatter_vec_r4, ierr)
+      decomp%scatter_vec_r4 = MPI_DATATYPE_NULL
+    endif
+    if (decomp%scatter_vec_r8 /= MPI_DATATYPE_NULL) then
+      call MPI_Type_free(decomp%scatter_vec_r8, ierr)
+      decomp%scatter_vec_r8 = MPI_DATATYPE_NULL
+    endif
+
     if (allocated(decomp%TwoPhaseScatter)) then
       do r = lbound(decomp%TwoPhaseScatter, 1), ubound(decomp%TwoPhaseScatter, 1)
         if (allocated(decomp%TwoPhaseScatter(r)%sendcounts_phase1)) deallocate(decomp%TwoPhaseScatter(r)%sendcounts_phase1)
@@ -509,11 +524,11 @@ contains
         if (allocated(decomp%TwoPhaseScatter(r)%senddispls_phase2)) deallocate(decomp%TwoPhaseScatter(r)%senddispls_phase2)
 
         ! Free Datatypes ONLY if they were actually created
-        if (decomp%TwoPhaseScatter(r)%localvec_r4 /= MPI_DATATYPE_NULL) call MPI_Type_free(decomp%TwoPhaseScatter(r)%localvec_r4, ierr)
-        if (decomp%TwoPhaseScatter(r)%localvec_r8 /= MPI_DATATYPE_NULL) call MPI_Type_free(decomp%TwoPhaseScatter(r)%localvec_r8, ierr)
+        !if (decomp%TwoPhaseScatter(r)%localvec_r4 /= MPI_DATATYPE_NULL) call MPI_Type_free(decomp%TwoPhaseScatter(r)%localvec_r4, ierr)
+        !if (decomp%TwoPhaseScatter(r)%localvec_r8 /= MPI_DATATYPE_NULL) call MPI_Type_free(decomp%TwoPhaseScatter(r)%localvec_r8, ierr)
 
-        if (decomp%TwoPhaseScatter(r)%vec_r4 /= MPI_DATATYPE_NULL) call MPI_Type_free(decomp%TwoPhaseScatter(r)%vec_r4, ierr)
-        if (decomp%TwoPhaseScatter(r)%vec_r8 /= MPI_DATATYPE_NULL) call MPI_Type_free(decomp%TwoPhaseScatter(r)%vec_r8, ierr)
+        !if (decomp%TwoPhaseScatter(r)%vec_r4 /= MPI_DATATYPE_NULL) call MPI_Type_free(decomp%TwoPhaseScatter(r)%vec_r4, ierr)
+        !if (decomp%TwoPhaseScatter(r)%vec_r8 /= MPI_DATATYPE_NULL) call MPI_Type_free(decomp%TwoPhaseScatter(r)%vec_r8, ierr)
       enddo
       deallocate(decomp%TwoPhaseScatter)
     endif
@@ -822,6 +837,212 @@ contains
     end do
   end subroutine TwoPhaseScatter_run
 
+  subroutine TwoPhaseScatter_run_multi(decomp, sgrid, xx_slice, mype_lbegin, ntotallev_batch, batch_size, &
+                                       LevelToMemberOffset, LevelToProcMap, LevelToVariableMap, &
+                                       LevelToLevelMap, VarToVarMap, nc_vartype, &
+                                       bundle_is_2d, bundle_true_idx, d4r4_t, d4r8_t)
+    use gsi_bundlemod, only: gsi_bundle
+    use m_kinds, only: r_kind
+    use netcdf, only: NF90_FLOAT, NF90_DOUBLE
+    use, intrinsic :: iso_c_binding, only : c_float, c_double
+    implicit none
+
+    type(twophase_decomp), target, asynchronous, intent(inout) :: decomp
+    type(sub2grid_info), intent(in) :: sgrid
+    type(gsi_bundle),    intent(inout) :: xx_slice(:)   ! 1..n_members_in_pass
+    integer, intent(in) :: mype_lbegin, ntotallev_batch, batch_size
+    integer(kind=4), intent(in) :: LevelToMemberOffset(:) ! 1..n_members_in_pass for each slab k
+    integer(kind=4), intent(in) :: LevelToProcMap(:), LevelToVariableMap(:)
+    integer(kind=4), intent(in) :: LevelToLevelMap(:), VarToVarMap(:)
+    integer(kind=4), intent(in) :: nc_vartype(:)
+    integer, intent(in) :: bundle_is_2d(:), bundle_true_idx(:)
+    real(4), allocatable, intent(inout), target, asynchronous :: d4r4_t(:,:,:)
+    real(8), allocatable, intent(inout), target, asynchronous :: d4r8_t(:,:,:)
+
+    integer :: b_start_curr, b_end_curr, n_in_batch_curr
+    integer :: b_start_next, b_end_next, n_in_batch_next
+    integer :: b_idx, b_ind, k, l, owner, mem_idx, ierr
+    integer :: file_var_idx, jedi_var_idx, bundle_idx
+    integer :: buf_curr, buf_next, offset_curr, offset_next
+    logical :: is_2d
+    real(kind=4), target :: dummy_r4(1,1)
+    real(kind=8), target :: dummy_r8(1,1)
+    integer :: reqs_p1(batch_size, 0:1), reqs_p2(batch_size, 0:1)
+
+    if (ntotallev_batch <= 0) return
+    l = mype_lbegin
+
+    ! 1. PRIME PIPELINE
+    buf_curr = 0
+    offset_curr = 0
+    b_start_curr = 1
+    b_end_curr = min(b_start_curr + batch_size - 1, ntotallev_batch)
+    n_in_batch_curr = b_end_curr - b_start_curr + 1
+
+    reqs_p1(:, buf_curr) = MPI_REQUEST_NULL
+    do b_idx = 1, n_in_batch_curr
+      k = b_start_curr + b_idx - 1
+      b_ind = b_idx + offset_curr
+      file_var_idx = LevelToVariableMap(k)
+      owner = LevelToProcMap(k)
+
+      if (sgrid%mype == owner) then
+        if (nc_vartype(file_var_idx) == NF90_FLOAT .or. r_kind == c_float) then
+          call TwoPhaseScatter_Phase1(decomp, owner, sgrid%mype, d4r4_t(:,:,l), b_ind, reqs_p1(b_idx, buf_curr))
+        else
+          call TwoPhaseScatter_Phase1(decomp, owner, sgrid%mype, d4r8_t(:,:,l), b_ind, reqs_p1(b_idx, buf_curr))
+        endif
+        l = l + 1
+      else
+        if (nc_vartype(file_var_idx) == NF90_FLOAT .or. r_kind == c_float) then
+          call TwoPhaseScatter_Phase1(decomp, owner, sgrid%mype, dummy_r4, b_ind, reqs_p1(b_idx, buf_curr))
+        else
+          call TwoPhaseScatter_Phase1(decomp, owner, sgrid%mype, dummy_r8, b_ind, reqs_p1(b_idx, buf_curr))
+        endif
+      endif
+    enddo
+
+    ! 2. OVERLAP MAIN LOOP
+    do b_start_next = 1 + batch_size, ntotallev_batch, batch_size
+      buf_next = 1 - buf_curr
+      offset_next = buf_next * batch_size
+      b_end_next = min(b_start_next + batch_size - 1, ntotallev_batch)
+      n_in_batch_next = b_end_next - b_start_next + 1
+
+      reqs_p1(:, buf_next) = MPI_REQUEST_NULL
+      do b_idx = 1, n_in_batch_next
+        k = b_start_next + b_idx - 1
+        b_ind = b_idx + offset_next
+        owner = LevelToProcMap(k)
+        file_var_idx = LevelToVariableMap(k)
+
+        if (sgrid%mype == owner) then
+          if (nc_vartype(file_var_idx) == NF90_FLOAT .or. r_kind == c_float) then
+            call TwoPhaseScatter_Phase1(decomp, owner, sgrid%mype, d4r4_t(:,:,l), b_ind, reqs_p1(b_idx, buf_next))
+          else
+            call TwoPhaseScatter_Phase1(decomp, owner, sgrid%mype, d4r8_t(:,:,l), b_ind, reqs_p1(b_idx, buf_next))
+          endif
+          l = l + 1
+        else
+          if (nc_vartype(file_var_idx) == NF90_FLOAT .or. r_kind == c_float) then
+            call TwoPhaseScatter_Phase1(decomp, owner, sgrid%mype, dummy_r4, b_ind, reqs_p1(b_idx, buf_next))
+          else
+            call TwoPhaseScatter_Phase1(decomp, owner, sgrid%mype, dummy_r8, b_ind, reqs_p1(b_idx, buf_next))
+          endif
+        endif
+      enddo
+
+      call MPI_Waitall(n_in_batch_curr, reqs_p1(1:n_in_batch_curr, buf_curr), MPI_STATUSES_IGNORE, ierr)
+
+      reqs_p2(:, buf_curr) = MPI_REQUEST_NULL
+      do b_idx = 1, n_in_batch_curr
+        k = b_start_curr + b_idx - 1
+        b_ind = b_idx + offset_curr
+        mem_idx = LevelToMemberOffset(k)
+        owner = LevelToProcMap(k)
+        file_var_idx = LevelToVariableMap(k)
+        jedi_var_idx = VarToVarMap(file_var_idx)
+        is_2d = (bundle_is_2d(jedi_var_idx) == 1)
+        bundle_idx = bundle_true_idx(jedi_var_idx)
+
+        if (nc_vartype(file_var_idx) == NF90_FLOAT .and. r_kind == c_double) then
+          call TwoPhaseScatter_Phase2(decomp, owner, sgrid%mype, &
+                                      decomp%scatter_recv_cast_workspace_r4(:,:,b_ind), b_ind, reqs_p2(b_idx, buf_curr))
+        else
+          if (is_2d) then
+            call TwoPhaseScatter_Phase2(decomp, owner, sgrid%mype, &
+                                        xx_slice(mem_idx)%r2(bundle_idx)%q(:,:), b_ind, reqs_p2(b_idx, buf_curr))
+          else
+            call TwoPhaseScatter_Phase2(decomp, owner, sgrid%mype, &
+                                        xx_slice(mem_idx)%r3(bundle_idx)%q(:,:,LevelToLevelMap(k)), b_ind, reqs_p2(b_idx, buf_curr))
+          endif
+        endif
+      enddo
+
+      call MPI_Waitall(n_in_batch_curr, reqs_p2(1:n_in_batch_curr, buf_curr), MPI_STATUSES_IGNORE, ierr)
+
+      ! OpenMP-parallelized float->double cast across all 8 threads per rank!
+      ! Each b_idx writes to a distinct (mem_idx, bundle_idx, level) 2D slice -> zero race conditions.
+      !$omp parallel do schedule(static) private(b_idx, k, b_ind, mem_idx, file_var_idx, jedi_var_idx, is_2d, bundle_idx)
+      do b_idx = 1, n_in_batch_curr
+        k = b_start_curr + b_idx - 1
+        b_ind = b_idx + offset_curr
+        file_var_idx = LevelToVariableMap(k)
+        if (nc_vartype(file_var_idx) == NF90_FLOAT .and. r_kind == c_double) then
+          mem_idx = LevelToMemberOffset(k)
+          jedi_var_idx = VarToVarMap(file_var_idx)
+          is_2d = (bundle_is_2d(jedi_var_idx) == 1)
+          bundle_idx = bundle_true_idx(jedi_var_idx)
+          if (is_2d) then
+            xx_slice(mem_idx)%r2(bundle_idx)%q(:,:) = &
+              real(decomp%scatter_recv_cast_workspace_r4(:,:,b_ind), kind=r_kind)
+          else
+            xx_slice(mem_idx)%r3(bundle_idx)%q(:,:,LevelToLevelMap(k)) = &
+              real(decomp%scatter_recv_cast_workspace_r4(:,:,b_ind), kind=r_kind)
+          endif
+        endif
+      enddo
+      !$omp end parallel do
+
+      buf_curr = buf_next
+      offset_curr = offset_next
+      b_start_curr = b_start_next
+      b_end_curr = b_end_next
+      n_in_batch_curr = n_in_batch_next
+    enddo
+
+    ! 3. DRAIN PIPELINE
+    call MPI_Waitall(n_in_batch_curr, reqs_p1(1:n_in_batch_curr, buf_curr), MPI_STATUSES_IGNORE, ierr)
+
+    reqs_p2(:, buf_curr) = MPI_REQUEST_NULL
+    do b_idx = 1, n_in_batch_curr
+      k = b_start_curr + b_idx - 1
+      b_ind = b_idx + offset_curr
+      mem_idx = LevelToMemberOffset(k)
+      owner = LevelToProcMap(k)
+      file_var_idx = LevelToVariableMap(k)
+      jedi_var_idx = VarToVarMap(file_var_idx)
+      is_2d = (bundle_is_2d(jedi_var_idx) == 1)
+      bundle_idx = bundle_true_idx(jedi_var_idx)
+
+      if (nc_vartype(file_var_idx) == NF90_FLOAT .and. r_kind == c_double) then
+        call TwoPhaseScatter_Phase2(decomp, owner, sgrid%mype, &
+                                    decomp%scatter_recv_cast_workspace_r4(:,:,b_ind), b_ind, reqs_p2(b_idx, buf_curr))
+      else
+        if (is_2d) then
+          call TwoPhaseScatter_Phase2(decomp, owner, sgrid%mype, &
+                                      xx_slice(mem_idx)%r2(bundle_idx)%q(:,:), b_ind, reqs_p2(b_idx, buf_curr))
+        else
+          call TwoPhaseScatter_Phase2(decomp, owner, sgrid%mype, &
+                                      xx_slice(mem_idx)%r3(bundle_idx)%q(:,:,LevelToLevelMap(k)), b_ind, reqs_p2(b_idx, buf_curr))
+        endif
+      endif
+    enddo
+
+    call MPI_Waitall(n_in_batch_curr, reqs_p2(1:n_in_batch_curr, buf_curr), MPI_STATUSES_IGNORE, ierr)
+
+    !$omp parallel do schedule(static) private(b_idx, k, b_ind, mem_idx, file_var_idx, jedi_var_idx, is_2d, bundle_idx)
+    do b_idx = 1, n_in_batch_curr
+      k = b_start_curr + b_idx - 1
+      b_ind = b_idx + offset_curr
+      file_var_idx = LevelToVariableMap(k)
+      if (nc_vartype(file_var_idx) == NF90_FLOAT .and. r_kind == c_double) then
+        mem_idx = LevelToMemberOffset(k)
+        jedi_var_idx = VarToVarMap(file_var_idx)
+        is_2d = (bundle_is_2d(jedi_var_idx) == 1)
+        bundle_idx = bundle_true_idx(jedi_var_idx)
+        if (is_2d) then
+          xx_slice(mem_idx)%r2(bundle_idx)%q(:,:) = &
+            real(decomp%scatter_recv_cast_workspace_r4(:,:,b_ind), kind=r_kind)
+        else
+          xx_slice(mem_idx)%r3(bundle_idx)%q(:,:,LevelToLevelMap(k)) = &
+            real(decomp%scatter_recv_cast_workspace_r4(:,:,b_ind), kind=r_kind)
+        endif
+      endif
+    enddo
+    !$omp end parallel do
+  end subroutine TwoPhaseScatter_run_multi
+
   subroutine TwoPhaseGather_run(decomp, sgrid, xx, mype_lbegin, ntotallev, batch_size, &
                                 LevelToProcMap, LevelToVariableMap, LevelToLevelMap, &
                                 VarToVarMap, nc_vartype, bundle_is_2d, bundle_true_idx, d4r4_t, d4r8_t)
@@ -1101,24 +1322,22 @@ contains
     integer, intent(in)  :: b_ind
     integer, intent(out) :: req_p2
 
-    integer :: ierr, vec
-    integer(kind=MPI_ADDRESS_KIND) :: lb, extent
-    integer :: myrow, mycol
+    integer :: ierr
+    integer :: myrow
 
     myrow = decomp%NSindex
-    mycol = decomp%EWindex
 
     associate(ts => decomp%TwoPhaseScatter(owner))
     if (myrow == decomp%MyRowGlobal(owner)) then
-      vec = ts%vec_r4
       call MPI_Iscatterv(decomp%scatter_workspace_r4(1,1,b_ind), ts%sendcounts_phase2, &
-                         ts%senddispls_phase2, vec, recvbuf(1,1), &
-                         ts%sendcounts_phase2(myrow), ts%localvec_r4, &
+                         ts%senddispls_phase2, decomp%scatter_vec_r4, recvbuf(1,1), &
+                         ts%sendcounts_phase2(myrow), decomp%scatter_localvec_r4, &
                          decomp%MyRankInStridedComm(owner), decomp%strided_comm, req_p2, ierr)
     else
       call MPI_Iscatterv(MPI_BOTTOM, ts%sendcounts_phase2, ts%senddispls_phase2, &
                          MPI_REAL, recvbuf(1,1), ts%sendcounts_phase2(myrow), &
-                         ts%localvec_r4, decomp%MyRankInStridedComm(owner), decomp%strided_comm, req_p2, ierr)
+                         decomp%scatter_localvec_r4, decomp%MyRankInStridedComm(owner), &
+                         decomp%strided_comm, req_p2, ierr)
     endif
     end associate
   end subroutine TwoPhaseScatter_Phase2_r4
@@ -1133,28 +1352,25 @@ contains
     integer, intent(in)  :: b_ind
     integer, intent(out) :: req_p2
 
-    integer :: ierr, vec
-    integer(kind=MPI_ADDRESS_KIND) :: lb, extent
-    integer :: myrow, mycol
+    integer :: ierr
+    integer :: myrow
 
     myrow = decomp%NSindex
-    mycol = decomp%EWindex
 
     associate(ts => decomp%TwoPhaseScatter(owner))
     if (myrow == decomp%MyRowGlobal(owner)) then
-      vec = ts%vec_r8
       call MPI_Iscatterv(decomp%scatter_workspace_r8(1,1,b_ind), ts%sendcounts_phase2, &
-                         ts%senddispls_phase2, vec, recvbuf(1,1), &
-                         ts%sendcounts_phase2(myrow), ts%localvec_r8, &
+                         ts%senddispls_phase2, decomp%scatter_vec_r8, recvbuf(1,1), &
+                         ts%sendcounts_phase2(myrow), decomp%scatter_localvec_r8, &
                          decomp%MyRankInStridedComm(owner), decomp%strided_comm, req_p2, ierr)
     else
       call MPI_Iscatterv(MPI_BOTTOM, ts%sendcounts_phase2, ts%senddispls_phase2, &
                          MPI_DOUBLE_PRECISION, recvbuf(1,1), ts%sendcounts_phase2(myrow), &
-                         ts%localvec_r8, decomp%MyRankInStridedComm(owner), decomp%strided_comm, req_p2, ierr)
+                         decomp%scatter_localvec_r8, decomp%MyRankInStridedComm(owner), &
+                         decomp%strided_comm, req_p2, ierr)
     endif
     end associate
   end subroutine TwoPhaseScatter_Phase2_r8
-
 
   subroutine TwoPhaseGather_Phase1_r4(decomp, owner, rank, sendbuf, b_ind, req_p1)
     implicit none

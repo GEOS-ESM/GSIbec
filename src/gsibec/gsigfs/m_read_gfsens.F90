@@ -42,6 +42,7 @@ module m_read_gfsens
   interface gfs_readens
      module procedure read_gfsens_
      module procedure read_gfsens_new_
+     module procedure read_gfsens_multimember_
   end interface
 
   integer(i_kind), allocatable, dimension(:) :: spec_send
@@ -80,780 +81,554 @@ module m_read_gfsens
 contains
 
 subroutine read_gfsens_new_(sgrid, xx, filename, npe, mype)
-  use module_ncfile_stat, only : ncfile_stat
-  use TwoPhaseScatterGather_JEDIGlobal
-  use netcdf
-  use mpi, only : MPI_Wtime, MPI_REAL, MPI_SUM
-  use constants, only: fv
-  use mpeu_util, only: getindex
-  use, intrinsic :: ieee_arithmetic
-  use, intrinsic :: iso_c_binding
-
   implicit none
-  real, parameter :: Pa_to_cb = 1.0e-3  ! Pa to centibars: 1 cb = 1000 Pa
-  character(len=*), parameter :: myname_ = myname//'::read_gfsens_new_'
   type(sub2grid_info), intent(in)    :: sgrid
   type(gsi_bundle),    intent(inout) :: xx(:)
   character(len=*),    intent(in)    :: filename(:)
   integer,             intent(in)    :: npe, mype
+  character(len=len(filename)), allocatable :: filenames_2d(:,:)
 
-  ! TwoPhase datatypes for scatter and gather
-  type(twophase_decomp) :: tpds, tpdg
+  allocate(filenames_2d(1, size(filename)))
+  filenames_2d(1, :) = filename(:)
+  call read_gfsens_multimember_(sgrid, xx, filenames_2d, npe, mype)
+  deallocate(filenames_2d)
+end subroutine read_gfsens_new_
 
-  integer :: num_restart_vars(numfiles)
-  character(len=500)  :: tmpvarlist(numfiles)
-  character(len=500), allocatable  :: varlist(:)
-  integer :: i, j, k, level, l, n, indexrst, file_var_idx, jedi_var_idx
-  integer :: iret,ilev,r,ncioid,var_id,loc
-  integer(kind=4), allocatable :: nlev(:), numvar(:)
+subroutine read_gfsens_multimember_(sgrid, xx, filenames, npe, mype)
+  use TwoPhaseScatterGather_JEDIGlobal
+  use netcdf
+  use mpi
+  use constants, only: fv
+  use, intrinsic :: iso_c_binding
+  implicit none
 
-  real(kind=4), target :: dummy_r4(1,1)
-  real(kind=8), target :: dummy_r8(1,1)
+  real(4), parameter :: Pa_to_cb = 1.0e-3_4
+  integer, parameter :: TILE_B = 32  ! Cache-blocking tile size for OpenMP transpose
+  character(len=*), parameter :: myname_ = myname//'::read_gfsens_multimember_'
 
-  type(ncfile_stat) :: ncfs_all
-  integer, allocatable :: out_fileid(:), out_lvlbegin(:), out_lvlend(:)
-  character(len=72), allocatable :: out_varname(:)
-  character(len=72), allocatable :: tmp_names(:)
-  character(len=72), allocatable :: bundle_vars(:)
-  integer, allocatable :: tmp_d3(:), tmp_fid(:)
+  type(sub2grid_info), intent(in)    :: sgrid
+  type(gsi_bundle),    intent(inout) :: xx(:)
+  character(len=*),    intent(in)    :: filenames(:,:) ! (nfiles_per_ens, ens_count)
+  integer,             intent(in)    :: npe, mype
 
-  ! sub communicator
-  integer :: color, key
-  integer :: uv_color, uv_comm
-  integer :: tq_color, tq_comm
-
-  ! MPI_Info
-  integer :: info
-
-  ! spread_comm communicator is used to distribute reads to all nodes in the job
-  integer :: node_comm, spread_comm
-  integer :: local_rank, spread_mype, is_node_leader, total_nodes, batch_size
+  type(twophase_decomp) :: tpds
+  integer :: nfiles_per_ens, ens_count
+  integer :: node_comm, spread_comm, local_rank, spread_mype, is_node_leader, total_nodes, batch_size
   integer, allocatable :: spread_to_world(:)
-  integer, allocatable :: reqs_p1(:), reqs_p2(:)
 
-  !real(4), pointer, contiguous :: d2r4ptr(:,:) => null()
-  !real(8), pointer, contiguous :: d2r8ptr(:,:) => null()
+  ! Bundle & file variable discovery (supports arbitrary split of variables across nfiles_per_ens)
+  integer :: n_cand_vars, nvars, i, j, k, f, v, iret, ierr, ncid, var_id, ndim, xtype
+  integer :: dimids(4), dimlen, ntotallev_one, ntotallev_pass
+  character(len=72), allocatable :: cand_gsi_names(:), cand_file_names(:)
+  integer, allocatable :: cand_is_2d(:), cand_true_idx(:), cand_fileid(:), cand_nlev(:), cand_xtype(:)
+  character(len=72), allocatable :: bundle_vars(:), varnames(:)
+  integer, allocatable :: bundle_is_2d(:), bundle_true_idx(:), var_fileid(:)
+  integer(kind=4), allocatable :: nlevpervar(:), nc_vartype(:), VarToVarMap(:)
 
-  real(4) :: sums_f,sumn_f,rnlon
-  real(8) :: sums_d,sumn_d
-  real(4),allocatable, target, asynchronous :: d4r4(:,:,:), d4r4_t(:,:,:)
-  real(8),allocatable, target, asynchronous :: d4r8(:,:,:), d4r8_t(:,:,:)
+  ! Multi-member grouping
+  integer :: min_ranks_per_member, target_groups, n_groups, ranks_per_group
+  integer :: my_group, my_group_rank, n_active_in_pass
+  integer, allocatable :: grp_fileid(:), grp_lvlbegin(:), grp_lvlend(:)
+  character(len=72), allocatable :: grp_varname(:)
+  integer(kind=4), allocatable :: grp_nlev(:)
 
-  integer :: iens, ierr
+  ! Per-rank assignment inside its member group
+  integer :: mype_fileid, mype_lbegin, mype_lend, mype_nlev, mype_vartype
+  character(len=72) :: mype_varname
+  integer :: file_idx_t, file_idx_q, file_idx_u, file_idx_v, l_counter
+  integer :: partner_tq_world, partner_uv_world
+
+  ! Lookup maps for a single member and for a multi-member pass
+  integer(kind=4), allocatable :: BaseLevelToGroupRank(:), BaseLevelToVar(:), BaseLevelToLev(:)
+  integer(kind=4), allocatable :: PassLevelToMember(:), PassLevelToProc(:), PassLevelToVar(:), PassLevelToLev(:)
+
+  ! Read, transpose, & pole buffers (allocated ONCE outside member loop)
+  real(4), allocatable, target, asynchronous :: d4r4(:,:,:), d4r4_t(:,:,:)
+  real(8), allocatable, target, asynchronous :: d4r8(:,:,:), d4r8_t(:,:,:)
+  real(4), allocatable :: q_chunk_r4(:,:,:), uv_send_r4(:,:), uv_recv_r4(:,:)
+  real(4), allocatable :: clons(:), slons(:)
+  real(4) :: rnlon_r4, sums_f, sumn_f, polnu_r4, polnv_r4, polsu_r4, polsv_r4
+  real(8) :: rnlon_r8, sums_d, sumn_d
+
+  integer :: pass_base, pass_end, iens, g, offset, l, ii, jj, i_blk, j_blk, id_sst
   integer(kind=4) :: starts(4), counts(4), pe_layout(2)
-  real(kind=8) :: tb1,tb2,tb3,tb4,tb5, times(5), walltime(5)
-  real(kind=8) :: te1,te2,te3,te4,te5
-  integer :: totalnumfiles, ens_count
-  real(4), allocatable :: clons(:), slons(:)  ! cos/sin of GFS longitudes for vector poles
+  integer :: nlvl2d, nlvl3d_small, nlvl3d
+  real(kind=8) :: tb1, tb2, te1, te2, te3, tb4, te4, tb5, te5, times(5), walltime(5)
+  integer, parameter :: TAG_Q2T = 100, TAG_UV = 200
 
-  ! Arrays to hold precomputed dot products for vector interpolated north and south poles
-  !real(4) :: polnu,polnv,polsu,polsv
-  !real(4), allocatable :: pu_n_c(:,:), pu_n_s(:,:), pu_s_c(:,:), pu_s_s(:,:)
-  !real(4), allocatable :: pv_n_c(:,:), pv_n_s(:,:), pv_s_c(:,:), pv_s_s(:,:)
-
-  ! Variables for exact bit-for-bit 32-bit vector pole interpolation
-  real(4), allocatable :: u_pole_n_r4(:,:), u_pole_s_r4(:,:)
-  real(4), allocatable :: v_pole_n_r4(:,:), v_pole_s_r4(:,:)
-  real(4) :: polnu_r4, polnv_r4, polsu_r4, polsv_r4, rnlon_r4
-
-  ! Variables for exact bit-for-bit 64-bit vector pole interpolation
-  real(8), allocatable :: u_pole_n_r8(:,:), u_pole_s_r8(:,:)
-  real(8), allocatable :: v_pole_n_r8(:,:), v_pole_s_r8(:,:)
-  real(8) :: polnu_r8, polnv_r8, polsu_r8, polsv_r8, rnlon_r8
-
-  logical :: gsi_,gfspoles_, is_2d
-  !integer :: f, nz, bundle_idx
-  integer :: bundle_idx
-  character(len=:), allocatable :: str
-  integer :: b_start, b_end, n_in_batch, b_ind, owner
-  integer :: id_u, id_v, id_t, id_q, id_ps, id_sst
-  integer :: global_lon_idx,local_n,local_s,k_file
-
-  ! Added to deal with missing SST data.
-  integer, allocatable :: bundle_is_2d(:), bundle_true_idx(:)
-
-  ! Debugging
-  real(4) :: checksum
-  real(4) :: checksum_v(sgrid%nsig), checksum_v_global(sgrid%nsig)
-
-  ! Used for early virtual temperature calculation
-  integer :: file_idx_t, file_idx_q, l_counter, v
-  integer :: partner_world_rank, partner_read_rank
-  integer :: world_group, read_group, tag_q2t
-  real(4), allocatable :: q_chunk_r4(:,:,:)
-  real(8), allocatable :: q_chunk_r8(:,:,:)
-
-  real(4), allocatable :: q_full_r4(:,:,:)
-  real(8), allocatable :: q_full_r8(:,:,:)
-
-  if(nxPE > 0 .AND. nyPE > 0) then
-    if( npe/=nxpe*nype ) then
-      call die(myname_,'NPE inconsistent from  NxPE NyPE ',npe)
-    endif
-  else
-    call die(myname_,'MPI Layout required for Two Phase Scatter/Gather ',npe)
+  if (nxpe <= 0 .or. nype <= 0 .or. npe /= nxpe * nype) then
+    call die(myname_, 'NPE inconsistent with NxPE * NyPE', npe)
   endif
 
-  gsi_ = .true.
-  gfspoles_ = .true.
-  ens_count = size(xx)
-  !ens_count = size(filename)
+  nfiles_per_ens = size(filenames, 1)
+  ens_count      = size(xx)
+  if (size(filenames, 2) < ens_count) then
+    call die(myname_, 'filenames second dimension smaller than size(xx)', size(filenames, 2))
+  endif
 
-  times(:)=0.0; walltime(:)=0.0
+  times(:) = 0.0_8; walltime(:) = 0.0_8
+  tb5 = MPI_Wtime(); tb1 = tb5
 
-  tb5 = MPI_Wtime()
-  tb1=tb5
-
-  ! Group ranks by physical shared-memory node
+  ! 1. Node-interleaved rank ordering (spread_comm) so member groups & readers spread across all nodes
   call MPI_Comm_split_type(gsi_mpi_comm_world, MPI_COMM_TYPE_SHARED, 0, MPI_INFO_NULL, node_comm, ierr)
   call MPI_Comm_rank(node_comm, local_rank, ierr)
-
-  ! Determine the number of physical computers being used.  Will use that number as the batch size for non-blocking scatter
-  is_node_leader = 0
-  if (local_rank == 0) is_node_leader = 1
+  is_node_leader = merge(1, 0, local_rank == 0)
   call MPI_Allreduce(is_node_leader, total_nodes, 1, MPI_INTEGER, MPI_SUM, gsi_mpi_comm_world, ierr)
-
-  batch_size=max(1,total_nodes)
-  batch_size=batch_size*3
-  !batch_size_gather=total_nodes
-  !batch_size_scatter=2*batch_size_gather
-
-  allocate(reqs_p1(batch_size), reqs_p2(batch_size))
   call MPI_Comm_free(node_comm, ierr)
 
-  ! Interleave ranks across nodes using local_rank as the sort key
+  batch_size = max(1, total_nodes) * 3
+
   call MPI_Comm_split(gsi_mpi_comm_world, 0, local_rank, spread_comm, ierr)
   call MPI_Comm_rank(spread_comm, spread_mype, ierr)
-
-  ! Create a dictionary to map the new interleaved rank back to the true world rank
   allocate(spread_to_world(0:npe-1))
   call MPI_Allgather(mype, 1, MPI_INTEGER, spread_to_world, 1, MPI_INTEGER, spread_comm, ierr)
 
-
-  allocate(bundle_vars(xx(1)%n2d+xx(1)%n3d-1))  ! not ingesting sst.  Need to set sst to 0.0 somewhere downstream
-  i=1
-  allocate(bundle_is_2d(xx(1)%n2d+xx(1)%n3d-1))
-  allocate(bundle_true_idx(xx(1)%n2d+xx(1)%n3d-1))
-  i=1
-  do j=1,xx(1)%n2d
-    if(trim(xx(1)%r2(j)%shortname) == 'sst') cycle
-    bundle_vars(i) = trim(xx(1)%r2(j)%shortname)
-    bundle_is_2d(i) = 1
-    bundle_true_idx(i) = j
-    i=i+1
+  ! 2. Build candidate variable list from xx(1) (skipping 'sst')
+  n_cand_vars = 0
+  do j = 1, xx(1)%n2d
+    if (trim(xx(1)%r2(j)%shortname) == 'sst') cycle
+    n_cand_vars = n_cand_vars + 1
   enddo
-  do j=1,xx(1)%n3d
-    bundle_vars(i) = trim(xx(1)%r3(j)%shortname)
-    bundle_is_2d(i) = 0
-    bundle_true_idx(i) = j
-    i=i+1
+  n_cand_vars = n_cand_vars + xx(1)%n3d
+
+  allocate(cand_gsi_names(n_cand_vars), cand_file_names(n_cand_vars))
+  allocate(cand_is_2d(n_cand_vars), cand_true_idx(n_cand_vars))
+  allocate(cand_fileid(n_cand_vars), cand_nlev(n_cand_vars), cand_xtype(n_cand_vars))
+
+  i = 0
+  do j = 1, xx(1)%n2d
+    if (trim(xx(1)%r2(j)%shortname) == 'sst') cycle
+    i = i + 1
+    cand_gsi_names(i)  = trim(xx(1)%r2(j)%shortname)
+    cand_file_names(i) = gfs_varname_(cand_gsi_names(i))
+    cand_is_2d(i)      = 1
+    cand_true_idx(i)   = j
+  enddo
+  do j = 1, xx(1)%n3d
+    i = i + 1
+    cand_gsi_names(i)  = trim(xx(1)%r3(j)%shortname)
+    cand_file_names(i) = gfs_varname_(cand_gsi_names(i))
+    cand_is_2d(i)      = 0
+    cand_true_idx(i)   = j
   enddo
 
+  ! 3. Rank 0 discovers which of the nfiles_per_ens files contains each variable, its levels, & type
+  cand_fileid(:) = 0; cand_nlev(:) = 0; cand_xtype(:) = 0
+  if (spread_mype == 0) then
+    do f = 1, nfiles_per_ens
+      call check(nf90_open(trim(filenames(f, 1)), nf90_nowrite, ncid))
+      do i = 1, n_cand_vars
+        if (cand_fileid(i) > 0) cycle  ! Already located in an earlier file
+        iret = nf90_inq_varid(ncid, trim(cand_file_names(i)), var_id)
+        if (iret == nf90_noerr) then
+          cand_fileid(i) = f
+          call check(nf90_inquire_variable(ncid, var_id, xtype=xtype, ndims=ndim, dimids=dimids))
+          cand_xtype(i) = xtype
+          if (ndim == 4) then
+            call check(nf90_inquire_dimension(ncid, dimids(3), len=dimlen))
+            cand_nlev(i) = dimlen
+          elseif (ndim == 3) then
+            call check(nf90_inquire_dimension(ncid, dimids(3), len=dimlen))
+            ! (x, y, time=1) -> 2D; (x, y, z>1) -> 3D
+            cand_nlev(i) = merge(1, dimlen, dimlen == 1)
+          else
+            cand_nlev(i) = 1
+          endif
+        endif
+      enddo
+      call check(nf90_close(ncid))
+    enddo
+  endif
 
-  if(allocated(nlev)) deallocate(nlev)
-  allocate(nlev(0:npe-1))
+  call MPI_Bcast(cand_fileid, n_cand_vars, MPI_INTEGER, 0, spread_comm, ierr)
+  call MPI_Bcast(cand_nlev,   n_cand_vars, MPI_INTEGER, 0, spread_comm, ierr)
+  call MPI_Bcast(cand_xtype,  n_cand_vars, MPI_INTEGER, 0, spread_comm, ierr)
+  call MPI_Comm_free(spread_comm, ierr)
 
-  !totalnumfiles=count(rstflag(:) .eqv. .true.)
-  totalnumfiles=1 ! this is set to one until I get a case that reads from more than one file.
-  if(allocated(FileNamesToProcess)) deallocate(FileNamesToProcess)
-  allocate(FileNamesToProcess(totalnumfiles))
-  FileNamesToProcess(1) = filename(1)
+  ! Filter to found variables (or abort if a required variable is missing; zero unmapped 2D vars like stl/sti)
+  nvars = count(cand_fileid > 0)
+  if (nvars == 0) call die(myname_, 'No matching ensemble variables found in input files', nfiles_per_ens)
 
-  allocate(numvar(totalnumfiles))
-  numvar(1)=size(bundle_vars)
-
-
-  tmpvarlist=''
-  allocate(varlist(totalnumfiles))
-  ! Need a whitespace separated string of variable names for each file to feed into ncfs_all%init
-  indexrst=1 ! this is set to one until I get a case that reads from more than one file.
-  do jedi_var_idx = 1,size(bundle_vars)
-    varlist(1) = trim(bundle_vars(jedi_var_idx))
-    if (len_trim(tmpvarlist(indexrst)) > 0) then
-      tmpvarlist(indexrst)=trim(tmpvarlist(indexrst)) //' '// gfs_varname_(trim(bundle_vars(jedi_var_idx)))
-    else
-      tmpvarlist(indexrst)=gfs_varname_(trim(bundle_vars(jedi_var_idx)))
+  ! Zero any 2D bundle fields not present in the files (e.g. sst, stl, sti)
+  do j = 1, n_cand_vars
+    if (cand_fileid(j) == 0) then
+      if (mype == 0) write(6,'(a,a,a)') myname_, ': skipping & zeroing missing field ', trim(cand_gsi_names(j))
+      if (cand_is_2d(j) == 1) then
+        do iens = 1, ens_count
+          xx(iens)%r2(cand_true_idx(j))%q(:,:) = 0.0_r_kind
+        enddo
+      else
+        call die(myname_, 'Required 3D variable missing from ensemble files: '//trim(cand_file_names(j)), 48)
+      endif
     endif
   enddo
 
-  varlist(1) = tmpvarlist(1)
-  !if(mype == 0) write(6,'("read_gfsens_new_: All vars minus sst: " A)') trim(varlist(1))
+  ! Group variables by file index (1..nfiles_per_ens) for clean sequential file grouping
+  allocate(bundle_vars(nvars), varnames(nvars), bundle_is_2d(nvars), bundle_true_idx(nvars))
+  allocate(var_fileid(nvars), nlevpervar(nvars), nc_vartype(nvars), VarToVarMap(nvars))
 
-!  i=1
-!  do n=1, numfiles
-!    if ( rstflag(n) ) then
-!      !FileNamesToProcess(i) = trim(self%datapath)//'/'//trim(self%filenames(n))
-!      FileNamesToProcess(i) = filename(1)
-!      numvar(i) = num_restart_vars(n)
-!      varlist(i) = tmpvarlist(n)
-!      i=i+1
-!    endif
-!  enddo
-
-  ! Total number of variables that will actually be read from files
-  ! (this can be smaller than size(fields) when PS is computed from DELP)
-  if(allocated(nlevpervar)) deallocate(nlevpervar)
-  allocate(nlevpervar(sum(numvar)))
-
-  if(allocated(varnames)) deallocate(varnames)
-  allocate(varnames(sum(numvar)))
-
-  if(allocated(nc_vartype)) deallocate(nc_vartype)
-  allocate(nc_vartype(sum(numvar)))
-
-  ! init on all ranks to avoid passing unallocated allocatable to MPI_Scatter
-  allocate(out_fileid(npe), out_varname(npe), out_lvlbegin(npe), out_lvlend(npe))
-
-  ! Parse files from one ensemble member
-  if(spread_mype==0) then
-    ! find dimension of each field
-    call ncfs_all%init(totalnumfiles, FileNamesToProcess, numvar, varlist)
-    !call ncfs_all%init(totalnumfiles, filename(1), numvar, varlist)
-    call ncfs_all%fill_dims()
-
-    allocate(tmp_names(ncfs_all%numvar), tmp_d3(ncfs_all%numvar), tmp_fid(ncfs_all%numvar))
-
-    ! Extract variables from NetCDF metadata
-    tmp_names(:) = ncfs_all%list_varname(1:ncfs_all%numvar)
-    tmp_d3(:)    = ncfs_all%dim_3(1:ncfs_all%numvar)
-
-    ! Build the file ID map (which variables belong to which file index)
-    i = 0
-    do n = 1, ncfs_all%numfiles
-      do k = 1, ncfs_all%numvarfile(n)
-        i = i + 1
-        tmp_fid(i) = n
-      enddo
-    enddo
-
-    ! distibute variables to each core
-    call distribute_io_work(npe, ncfs_all%numvar, tmp_names, tmp_d3, tmp_fid, &
-                            out_fileid, out_varname, out_lvlbegin, out_lvlend, nlev)
-    nlev(:)=0
-    do i=0,npe-1
-      if( (out_lvlend(i+1) > 0) .and. (out_lvlbegin(i+1) > 0) ) then
-        nlev(i) = (out_lvlend(i+1) - out_lvlbegin(i+1) + 1)
+  v = 0
+  do f = 1, nfiles_per_ens
+    do i = 1, n_cand_vars
+      if (cand_fileid(i) == f) then
+        v = v + 1
+        bundle_vars(v)     = cand_gsi_names(i)
+        varnames(v)        = cand_file_names(i)
+        bundle_is_2d(v)    = cand_is_2d(i)
+        bundle_true_idx(v) = cand_true_idx(i)
+        var_fileid(v)      = f
+        nlevpervar(v)      = cand_nlev(i)
+        nc_vartype(v)      = cand_xtype(i)
+        VarToVarMap(v)     = v
       endif
     enddo
-    ntotallev = sum(ncfs_all%dim_3)
+  enddo
+  deallocate(cand_gsi_names, cand_file_names, cand_is_2d, cand_true_idx, cand_fileid, cand_nlev, cand_xtype)
 
-    nlevpervar(:ncfs_all%numvar) = ncfs_all%dim_3(:)
-    varnames(:ncfs_all%numvar) = ncfs_all%list_varname(:)  ! Names of vcariables to be processed
-    nc_vartype(:ncfs_all%numvar) = ncfs_all%vartype(:)        ! NetCDF type of each variable
-    deallocate(tmp_names, tmp_d3, tmp_fid)
-    call ncfs_all%close()
-  endif
-
-  deallocate(varlist)
-
-  ! Let all ranks know what is going on
-  call MPI_Scatter(out_fileid  ,  1,   mpi_integer, mype_fileid ,  1, mpi_integer  , 0, spread_comm,ierr)
-  call MPI_Scatter(out_varname , 72, mpi_character, mype_varname, 72, mpi_character, 0, spread_comm,ierr)
-  call MPI_Scatter(out_lvlbegin,  1,   mpi_integer, mype_lbegin ,  1, mpi_integer  , 0, spread_comm,ierr)
-  call MPI_Scatter(out_lvlend  ,  1,   mpi_integer, mype_lend   ,  1, mpi_integer  , 0, spread_comm,ierr)
-  deallocate(out_fileid, out_varname, out_lvlbegin, out_lvlend)
-
-  call MPI_Bcast(ntotallev, 1, mpi_integer, 0, spread_comm,ierr)
-  call MPI_Bcast(nlev, npe, mpi_integer, 0, spread_comm,ierr)
-  call MPI_Bcast(nlevpervar, sum(numvar), mpi_integer, 0, spread_comm,ierr)
-  call MPI_Bcast(varnames, 72*sum(numvar), mpi_character, 0, spread_comm,ierr)
-  call MPI_Bcast(nc_vartype, sum(numvar), mpi_integer, 0, spread_comm,ierr)
-
-  ! Find this rank's assigned vartype by matching the assigned varname
-
-  mype_vartype = -1
-  do i = 1, sum(numvar)
-    if (trim(varnames(i)) == trim(adjustl(mype_varname))) then
-      mype_vartype = nc_vartype(i)
-      exit
+  ! 4. Choose number of concurrent member reader groups (n_groups)
+  nlvl2d = 0; nlvl3d_small = 0; nlvl3d = 0
+  do v = 1, nvars
+    if (nlevpervar(v) > 10) then
+      nlvl3d = nlvl3d + 1
+    elseif (nlevpervar(v) > 1) then
+      nlvl3d_small = nlvl3d_small + nlevpervar(v)
+    else
+      nlvl2d = nlvl2d + 1
     endif
   enddo
+  min_ranks_per_member = nlvl2d + nlvl3d_small + nlvl3d
 
-  ! Map field level to the process handling that level
-  ! LevelToProcMap(levelIndex) gives the rank
-  if(allocated(LevelToProcMap)) deallocate(LevelToProcMap)
-  allocate(LevelToProcMap(ntotallev))
-  LevelToProcMap(:) = -999
-  l=1
-  do r=0,npe-1
-    do i=1,nlev(r)
-      LevelToProcMap(l) = spread_to_world(r)
-      l=l+1
-    enddo
-  enddo
-  call MPI_Comm_free(spread_comm, ierr)
-  deallocate(spread_to_world)
-
-  if (any(LevelToProcMap(:) == -999)) then
-    write(6,'("read_gfsens_new_: Some sigma level were not assigned")')
-    call MPI_Abort(gsi_mpi_comm_world,10,ierr)
+  ! Aim for ~32-48 ranks per member group (e.g., 8 concurrent members x 48 ranks on 384 PEs)
+  ! while never exceeding ens_count or dropping below min_ranks_per_member.
+  target_groups = max(1, min(ens_count, npe / max(min_ranks_per_member, nlvl2d + nlvl3d_small + 4 * max(1, nlvl3d))))
+  ! Also allow up to 8-10 groups if 3 ranks per 3D var fits (e.g., 1 + 3*10 = 31 ranks/group -> up to 10-12 groups)
+  if (target_groups < min(8, ens_count) .and. npe / min(8, ens_count) >= nlvl2d + nlvl3d_small + 3 * max(1, nlvl3d)) then
+    target_groups = min(8, ens_count)
   endif
+  n_groups = max(1, min(ens_count, target_groups))
+  ranks_per_group = npe / n_groups
 
-  ! Map combined level to variable
-  ! LevelToVariableMap(levelIndex) gives an index into the fields array
-  if(allocated(LevelToVariableMap)) deallocate(LevelToVariableMap)
-  allocate(LevelToVariableMap(ntotallev))
-  LevelToVariableMap(:) = -999
-  l=1
-  do file_var_idx=1,sum(numvar)
-    do i=1,nlevpervar(file_var_idx)
-      LevelToVariableMap(l) = file_var_idx
-      l=l+1
-    enddo
-  enddo
+  my_group      = spread_mype / ranks_per_group   ! 0 .. n_groups-1 (or >= n_groups for remainder ranks)
+  my_group_rank = modulo(spread_mype, ranks_per_group)
 
-  if (any(LevelToVariableMap(:) == -999)) then
-    loc = findloc(LevelToVariableMap, value=-999, dim=1, back=.false.)
-    write(6,'("read_gfsens_new_: Some variables were not assigned ",2I6)') ntotallev,loc
-    call MPI_Abort(gsi_mpi_comm_world,11,ierr)
-  endif
+  ! 5. Compute intra-group work distribution identically on all ranks (no MPI needed!)
+  allocate(grp_fileid(ranks_per_group), grp_varname(ranks_per_group))
+  allocate(grp_lvlbegin(ranks_per_group), grp_lvlend(ranks_per_group), grp_nlev(0:ranks_per_group-1))
 
-  ! Map combined level to variable level
-  ! LevelToLevelMap(levelIndex) gives an index into fields(var)%array
-  ! JEDI Global wants 3D arrays flipped vertically so adjust the level mapping
-  ! to force the scatter process to make them land in the right place
-  if(allocated(LevelToLevelMap)) deallocate(LevelToLevelMap)
-  allocate(LevelToLevelMap(ntotallev))
-  LevelToLevelMap(:) = -999
-  l=1
-  do file_var_idx=1,sum(numvar)
-    do i=1,nlevpervar(file_var_idx)
-      !LevelToLevelMap(l) = i
-      LevelToLevelMap(l) = nlevpervar(file_var_idx) - i + 1
-      l=l+1
+  call distribute_io_work(ranks_per_group, nvars, varnames, int(nlevpervar), var_fileid, &
+                          grp_fileid, grp_varname, grp_lvlbegin, grp_lvlend, grp_nlev)
+
+  ntotallev_one = sum(nlevpervar)
+  allocate(BaseLevelToGroupRank(ntotallev_one), BaseLevelToVar(ntotallev_one), BaseLevelToLev(ntotallev_one))
+
+  l = 1
+  do i = 0, ranks_per_group - 1
+    do k = 1, grp_nlev(i)
+      BaseLevelToGroupRank(l) = i
+      l = l + 1
     enddo
   enddo
 
-  if (any(LevelToLevelMap(:) == -999)) then
-    write(6,'("read_gfsens_new_: Some levels were not assigned")')
-    call MPI_Abort(gsi_mpi_comm_world,12,ierr)
-  endif
-
-
-  ! Identify the file variable indices for Temperature and Humidity
-  file_idx_t = 0; file_idx_q = 0
-  do i = 1, sum(numvar)
-    if (trim(varnames(i)) == 'tmp') file_idx_t = i
-    if (trim(varnames(i)) == 'spfh') file_idx_q = i
+  l = 1
+  do v = 1, nvars
+    do k = 1, nlevpervar(v)
+      BaseLevelToVar(l) = v
+      BaseLevelToLev(l) = nlevpervar(v) - k + 1  ! Vertical flip for GSI bottom-to-top convention
+      l = l + 1
+    enddo
   enddo
 
-  ! Precompute the global rank of the counterpart holding my exact Z-levels
-  partner_world_rank = MPI_PROC_NULL
-  if (trim(mype_varname) == 'tmp' .and. file_idx_q > 0) then
-     l_counter = 1
-     do v = 1, file_idx_q - 1
-        l_counter = l_counter + nlevpervar(v)
-     enddo
-     partner_world_rank = LevelToProcMap(l_counter + mype_lbegin - 1)
-  else if (trim(mype_varname) == 'spfh' .and. file_idx_t > 0) then
-     l_counter = 1
-     do v = 1, file_idx_t - 1
-        l_counter = l_counter + nlevpervar(v)
-     enddo
-     partner_world_rank = LevelToProcMap(l_counter + mype_lbegin - 1)
-  end if
+  ! Extract this rank's assignment within its member group
+  if (my_group < n_groups) then
+    mype_fileid  = grp_fileid(my_group_rank + 1)
+    mype_varname = grp_varname(my_group_rank + 1)
+    mype_lbegin  = grp_lvlbegin(my_group_rank + 1)
+    mype_lend    = grp_lvlend(my_group_rank + 1)
+    mype_nlev    = grp_nlev(my_group_rank)
+  else
+    mype_fileid  = 0
+    mype_varname = ""
+    mype_lbegin  = 0
+    mype_lend    = -1
+    mype_nlev    = 0
+  endif
+  deallocate(grp_fileid, grp_varname, grp_lvlbegin, grp_lvlend, grp_nlev)
 
-  deallocate(nlevpervar)
-
-
-  if(allocated(VarToVarMap)) deallocate(VarToVarMap)
-  allocate(VarToVarMap(sum(numvar)))
-  VarToVarMap(:) = -999
-  !do jedi_var_idx = 1,xx(1)%NumVars
-  do jedi_var_idx = 1,size(bundle_vars)
-    do file_var_idx = 1,sum(numvar)
-      if (trim(gfs_varname_(trim(bundle_vars(jedi_var_idx)))) == trim(varnames(file_var_idx))) then
-        VarToVarMap(file_var_idx) = jedi_var_idx
+  mype_vartype = -1
+  if (mype_fileid > 0) then
+    do v = 1, nvars
+      if (var_fileid(v) == mype_fileid .and. trim(varnames(v)) == trim(adjustl(mype_varname))) then
+        mype_vartype = nc_vartype(v)
         exit
       endif
     enddo
+  endif
+
+  ! 6. Precompute exact level-aligned world-rank partners for T<->Q and U<->V within my_group!
+  file_idx_t = 0; file_idx_q = 0; file_idx_u = 0; file_idx_v = 0
+  do v = 1, nvars
+    select case (trim(varnames(v)))
+    case ('tmp');  file_idx_t = v
+    case ('spfh'); file_idx_q = v
+    case ('ugrd'); file_idx_u = v
+    case ('vgrd'); file_idx_v = v
+    end select
   enddo
-  deallocate(varnames)
 
-  if (any(VarToVarMap(:) == -999)) then
-    write(6,'("read_gfsens_new_: Some variables not mapped",21I6)') VarToVarMap(1:sum(numvar))
-    call MPI_Abort(gsi_mpi_comm_world,112,ierr)
-  endif
-  deallocate(numvar)
-
-  ! Create sub-communicator to handle each file
-  key=mype+1
-  if(mype_fileid > 0 .and. mype_fileid <= totalnumfiles) then
-       color = mype_fileid
-  else
-       color = MPI_UNDEFINED
-  endif
-
-  call MPI_Comm_split(gsi_mpi_comm_world,color,key,read_comm,ierr)
-  if ( ierr /= 0 ) then
-       write(6,'(a,i5)')'***ERROR*** after mpi_comm_create with iret = ',ierr
-       call mpi_abort(gsi_mpi_comm_world,101,ierr)
+  partner_tq_world = MPI_PROC_NULL
+  partner_uv_world = MPI_PROC_NULL
+  if (mype_fileid > 0) then
+    if (trim(mype_varname) == 'tmp' .and. file_idx_q > 0) then
+      l_counter = sum(nlevpervar(1:file_idx_q-1)) + mype_lbegin
+      partner_tq_world = spread_to_world(my_group * ranks_per_group + BaseLevelToGroupRank(l_counter))
+    elseif (trim(mype_varname) == 'spfh' .and. file_idx_t > 0) then
+      l_counter = sum(nlevpervar(1:file_idx_t-1)) + mype_lbegin
+      partner_tq_world = spread_to_world(my_group * ranks_per_group + BaseLevelToGroupRank(l_counter))
+    elseif (trim(mype_varname) == 'ugrd' .and. file_idx_v > 0) then
+      l_counter = sum(nlevpervar(1:file_idx_v-1)) + mype_lbegin
+      partner_uv_world = spread_to_world(my_group * ranks_per_group + BaseLevelToGroupRank(l_counter))
+    elseif (trim(mype_varname) == 'vgrd' .and. file_idx_u > 0) then
+      l_counter = sum(nlevpervar(1:file_idx_u-1)) + mype_lbegin
+      partner_uv_world = spread_to_world(my_group * ranks_per_group + BaseLevelToGroupRank(l_counter))
+    endif
   endif
 
-  ! Translate the partner's world rank into its equivalent read_comm rank
-  partner_read_rank = MPI_PROC_NULL
-  if (partner_world_rank /= MPI_PROC_NULL .and. read_comm /= MPI_COMM_NULL) then
-     call MPI_Comm_group(gsi_mpi_comm_world, world_group, ierr)
-     call MPI_Comm_group(read_comm, read_group, ierr)
-     call MPI_Group_translate_ranks(world_group, 1, partner_world_rank, read_group, partner_read_rank, ierr)
-     call MPI_Group_free(world_group, ierr)
-     call MPI_Group_free(read_group, ierr)
-  end if
-
-  te1 = MPI_Wtime()
-  times(1) = te1-tb1
-
-! read 2D slab from each file using sub communicator
-  call mpi_barrier(gsi_mpi_comm_world,ierr)
-  call MPI_Info_create(info, ierr)
-  call MPI_Info_set(info, "romio_cb_read", "disable", ierr)
-
-  ! Vector pole override for u (sf or u) and v (vp or v) 3D pair.
-  ! GFS longitudes are uniformly spaced 0 to 360: lon(j) = (j-1)*360/nlon deg.
+  ! 7. Pre-allocate all read, transpose, and partner exchange workspaces ONCE
   allocate(clons(sgrid%nlon), slons(sgrid%nlon))
   call compute_loncs_nc_(sgrid%nlon, clons, slons)
 
-  uv_comm = MPI_COMM_NULL
-  tq_comm = MPI_COMM_NULL
+  if (mype_fileid > 0) then
+    if (mype_vartype == NF90_FLOAT .or. (mype_vartype == NF90_DOUBLE .and. r_kind == c_float)) then
+      allocate(d4r4(sgrid%nlon, sgrid%nlat-2, mype_lbegin:mype_lend))
+      allocate(d4r4_t(0:sgrid%nlat+1, 0:sgrid%nlon+1, mype_lbegin:mype_lend))
+      if (trim(mype_varname) == 'tmp' .and. partner_tq_world /= MPI_PROC_NULL) then
+        allocate(q_chunk_r4(sgrid%nlon, sgrid%nlat-2, mype_lbegin:mype_lend))
+      endif
+      if (partner_uv_world /= MPI_PROC_NULL) then
+        allocate(uv_send_r4(sgrid%nlon, 2 * mype_nlev))
+        allocate(uv_recv_r4(sgrid%nlon, 2 * mype_nlev))
+      endif
+    elseif (mype_vartype == NF90_DOUBLE .and. r_kind == c_double) then
+      allocate(d4r8(sgrid%nlon, sgrid%nlat-2, mype_lbegin:mype_lend))
+      allocate(d4r8_t(0:sgrid%nlat+1, 0:sgrid%nlon+1, mype_lbegin:mype_lend))
+    endif
+  endif
 
-  pe_layout(1)=nxpe; pe_layout(2)=nype
+  allocate(PassLevelToMember(n_groups * ntotallev_one))
+  allocate(PassLevelToProc(n_groups * ntotallev_one))
+  allocate(PassLevelToVar(n_groups * ntotallev_one))
+  allocate(PassLevelToLev(n_groups * ntotallev_one))
+
+  pe_layout = [nxpe, nype]
   call TwoPhaseScatter_init(tpds, sgrid, npe, pe_layout, batch_size, halo_width=1)
 
-  do iens=1,ens_count
+  te1 = MPI_Wtime()
+  times(1) = te1 - tb1
 
-    ! Only ranks assigned one or more levels from the combined set of levels enter here
-    if (MPI_COMM_NULL /= read_comm) then
+  ! ====================================================================================
+  ! 8. OUTER MULTI-MEMBER PASS LOOP (e.g., 5 passes of 8 concurrent members for n_ens=40)
+  ! ====================================================================================
+  do pass_base = 1, ens_count, n_groups
+    pass_end = min(pass_base + n_groups - 1, ens_count)
+    n_active_in_pass = pass_end - pass_base + 1
 
+    ! Active reader ranks read their assigned member's file via serial NF90_NOWRITE
+    if (mype_fileid > 0 .and. my_group < n_active_in_pass) then
+      iens = pass_base + my_group
       tb2 = MPI_Wtime()
 
-      iret=nf90_open(trim(filename(iens)),ior(nf90_nowrite,nf90_mpiio),ncioid,comm=read_comm,info=info)
-      if(iret/=nf90_noerr) then
-        write(6,'("read_restart_fields_reg: Error opening NetCDF file ",2A,I4,A,I4)') &
-                   trim(FileNamesToProcess(mype_fileid)),' fileid=',mype_fileid,', Status =',iret
-        write(6,*)  nf90_strerror(iret)
-        stop 333
+      call check(nf90_open(trim(filenames(mype_fileid, iens)), nf90_nowrite, ncid))
+      call check(nf90_inq_varid(ncid, trim(adjustl(mype_varname)), var_id))
+
+      starts = [1, 1, mype_lbegin, 1]
+      counts = [sgrid%nlon, sgrid%nlat-2, mype_nlev, 1]
+
+      if (mype_vartype == NF90_FLOAT .or. (mype_vartype == NF90_DOUBLE .and. r_kind == c_float)) then
+        call check(nf90_get_var(ncid, var_id, d4r4(:,:,mype_lbegin:mype_lend), start=starts, count=counts))
+      else
+        call check(nf90_get_var(ncid, var_id, d4r8(:,:,mype_lbegin:mype_lend), start=starts, count=counts))
       endif
-
-      if(iens == 1) then
-        ! Assign a color to U and V ranks; exclude all others
-        if (trim(mype_varname) == 'ugrd' .or. trim(mype_varname) == 'vgrd') then
-           uv_color = 1
-        else
-           uv_color = MPI_UNDEFINED
-        end if
-        call MPI_Comm_split(read_comm, uv_color, mype, uv_comm, ierr)
-
-        ! Assign a color to T and SPFH ranks; exclude all others
-        if (trim(mype_varname) == 'tmp' .or. trim(mype_varname) == 'spfh') then
-           tq_color = 1
-        else
-           tq_color = MPI_UNDEFINED
-        end if
-        call MPI_Comm_split(read_comm, tq_color, mype, tq_comm, ierr)
-
-
-        ! Allocated storage for file arrays as well as padded and transposed versions needed by JEDI
-        if(mype_vartype==NF90_FLOAT) then
-          allocate(d4r4(sgrid%nlon,sgrid%nlat-2,mype_lbegin:mype_lend))
-          allocate(d4r4_t(0:sgrid%nlat+1,0:sgrid%nlon+1,mype_lbegin:mype_lend))  ! allocated to the same size as the global fields with buffer
-          if (uv_comm /= MPI_COMM_NULL) then
-            allocate(u_pole_n_r4(sgrid%nlon, sgrid%nsig))
-            allocate(u_pole_s_r4(sgrid%nlon, sgrid%nsig))
-            allocate(v_pole_n_r4(sgrid%nlon, sgrid%nsig))
-            allocate(v_pole_s_r4(sgrid%nlon, sgrid%nsig))
-          endif
-
-        elseif(mype_vartype==NF90_DOUBLE .and. r_kind == c_double) then
-          ! The file provides c_double and application wants c_double, so don't convert during read
-          allocate(d4r8(sgrid%nlon,sgrid%nlat-2,mype_lbegin:mype_lend))
-          allocate(d4r8_t(0:sgrid%nlat+1,0:sgrid%nlon+1,mype_lbegin:mype_lend))
-          allocate(u_pole_n_r8(sgrid%nlon, sgrid%nsig))
-          allocate(u_pole_s_r8(sgrid%nlon, sgrid%nsig))
-          allocate(v_pole_n_r8(sgrid%nlon, sgrid%nsig))
-          allocate(v_pole_s_r8(sgrid%nlon, sgrid%nsig))
-
-        elseif(mype_vartype==NF90_DOUBLE .and. r_kind == c_float) then
-          ! The file provides c_double but application wants c_float,
-          ! so convert to c_float during read to avoid scattering more data than needed
-          allocate(d4r4(sgrid%nlon,sgrid%nlat-2,mype_lbegin:mype_lend))
-          allocate(d4r4_t(0:sgrid%nlat+1,0:sgrid%nlon+1,mype_lbegin:mype_lend))
-          allocate(u_pole_n_r4(sgrid%nlon, sgrid%nsig))
-          allocate(u_pole_s_r4(sgrid%nlon, sgrid%nsig))
-          allocate(v_pole_n_r4(sgrid%nlon, sgrid%nsig))
-          allocate(v_pole_s_r4(sgrid%nlon, sgrid%nsig))
-        else
-          write(6,*) 'Warning, unknown datatype'
-        endif
-      endif ! iens == 1
-
-
-      starts=(/1,1,mype_lbegin,1/)
-      counts=(/sgrid%nlon,sgrid%nlat-2,(mype_lend - mype_lbegin + 1),1/)
-
-      call check( nf90_inq_varid(ncioid, trim(adjustl(mype_varname)), var_id) )
-      iret = nf90_var_par_access(ncioid, var_id, nf90_independent)
-      if(mype_vartype==NF90_FLOAT) then
-        call check( nf90_get_var(ncioid,var_id,d4r4(:,:,mype_lbegin:mype_lend),start=starts,count=counts) )
-      elseif(mype_vartype==NF90_DOUBLE .and. r_kind == c_double) then
-        ! The file provides c_double and application wants c_double, so don't convert during read
-        call check( nf90_get_var(ncioid,var_id,d4r8(:,:,mype_lbegin:mype_lend),start=starts,count=counts) )
-      elseif(mype_vartype==NF90_DOUBLE .and. r_kind == c_float) then
-        ! The file provides c_double but application wants c_float,
-        ! so allow NetCDF to convert to c_float during read to avoid
-        ! scattering more data than needed.
-        call check( nf90_get_var(ncioid,var_id,d4r4(:,:,mype_lbegin:mype_lend),start=starts,count=counts) )
-      endif
-      iret=nf90_close(ncioid)
+      call check(nf90_close(ncid))
 
       te2 = MPI_Wtime()
-      times(2) = times(2) + (te2-tb2)
-      if(mype_vartype==NF90_FLOAT) then
-        ! Convert surface pressure now instead of after the scatter to maintain bit-reproducible output
+      times(2) = times(2) + (te2 - tb2)
+
+      ! --- Pre-scatter physics, cache-blocked OpenMP transpose, poles, & halos ---
+      if (mype_vartype == NF90_FLOAT) then
         if (trim(mype_varname) == 'pressfc') then
+          !$omp parallel workshare
           d4r4(:,:,mype_lbegin:mype_lend) = d4r4(:,:,mype_lbegin:mype_lend) * Pa_to_cb
+          !$omp end parallel workshare
         endif
 
-        ! Compute virtual temperature now to maintain bit-reproducible output
-        tag_q2t = 100
-        if (partner_read_rank /= MPI_PROC_NULL) then
+        ! Pairwise T <-> Q exchange for virtual temperature (bit-for-bit identical)
+        if (partner_tq_world /= MPI_PROC_NULL) then
           if (trim(mype_varname) == 'tmp') then
-            ! I need to RECEIVE Humidity data.
-            allocate(q_chunk_r4(sgrid%nlon, sgrid%nlat-2, mype_lbegin:mype_lend))
-          
-            call MPI_Recv(q_chunk_r4, size(q_chunk_r4), MPI_REAL, partner_read_rank, tag_q2t, &
-                          read_comm, MPI_STATUS_IGNORE, ierr)
-             
+            call MPI_Recv(q_chunk_r4, size(q_chunk_r4), MPI_REAL, partner_tq_world, TAG_Q2T, &
+                          gsi_mpi_comm_world, MPI_STATUS_IGNORE, ierr)
+            !$omp parallel do schedule(static) private(k, j, i)
             do k = mype_lbegin, mype_lend
-                  d4r4(:,:,k) = d4r4(:,:,k) * (1.0_4 + fv * max(0.0_4, q_chunk_r4(:,:,k)))
-            end do
-            deallocate(q_chunk_r4)
-             
-          else if (trim(mype_varname) == 'spfh') then
-            ! I need to SEND my data to the appropritate temperature rank.
-            ! Use MPI_Send so the rank waits until the T rank is ready to pull the data
-            call MPI_Send(d4r4(:,:,mype_lbegin:mype_lend), size(d4r4(:,:,mype_lbegin:mype_lend)), &
-                          MPI_REAL, partner_read_rank, tag_q2t, read_comm, ierr)
-          end if
-        end if
-
-
-        ! Add north and south poles, transpose horizontally and then invert first dimension (North/South)
-        do k = mype_lbegin,mype_lend
-          sums_f = 0.0
-          sumn_f = 0.0
-          do j=1,sgrid%nlat-2
-            do i=1,sgrid%nlon
-              d4r4_t(sgrid%nlat -j,i,k) = d4r4(i,j,k)
-            end do
-          end do
-
-          ! Pole interpolation for scalars
-          rnlon = 1.0 / real(sgrid%nlon)
-          sums_f = sum(d4r4(:, sgrid%nlat-2, k)) * rnlon
-          sumn_f = sum(d4r4(:,            1, k)) * rnlon
-          ! Apply to the poles (rows 1 and nlat)
-          do j = 1, sgrid%nlon
-            d4r4_t(         1, j, k) = sums_f
-            d4r4_t(sgrid%nlat, j, k) = sumn_f
-          end do
-
-          ! halo update code is lifted from reorder21_() which uses ltosi_s and ltosj_s from general_sub2grid_mod to fill halo points
-          !if(s%ltosj_s(ns)==     0) s%ltosj_s(ns)=nlon
-          !if(s%ltosj_s(ns)==nlon+1) s%ltosj_s(ns)=1
-          ! Periodic Longitude Wraps (East/West Halos)
-          d4r4_t(:,            0, k) = d4r4_t(:, sgrid%nlon, k)
-          d4r4_t(:, sgrid%nlon+1, k) = d4r4_t(:,          1, k)
-
-          !if(s%ltosi_s(ns)==     0) s%ltosi_s(ns)=1
-          !if(s%ltosi_s(ns)==nlat+1) s%ltosi_s(ns)=nlat
-          ! Latitude outward copies (North/South Halos)
-          d4r4_t(           0, :, k) = d4r4_t(         1, :, k)
-          d4r4_t(sgrid%nlat+1, :, k) = d4r4_t(sgrid%nlat, :, k)
-        enddo
-
-        ! Pole interpolation for vectors (fillpoles_v_nc_)
-        ! Collect needed u and v values for the weight computation
-        if (uv_comm /= MPI_COMM_NULL) then
-          u_pole_n_r4(:, :) = 0.0; u_pole_s_r4(:, :) = 0.0
-          v_pole_n_r4(:, :) = 0.0; v_pole_s_r4(:, :) = 0.0
+              do j = 1, sgrid%nlat - 2
+                do i = 1, sgrid%nlon
+                  d4r4(i,j,k) = d4r4(i,j,k) * (1.0_4 + real(fv, 4) * max(0.0_4, q_chunk_r4(i,j,k)))
+                enddo
+              enddo
+            enddo
+            !$omp end parallel do
+          elseif (trim(mype_varname) == 'spfh') then
+            call MPI_Send(d4r4(:,:,mype_lbegin:mype_lend), size(d4r4), MPI_REAL, partner_tq_world, TAG_Q2T, &
+                          gsi_mpi_comm_world, ierr)
+          endif
         endif
-        if (trim(mype_varname) == 'ugrd') then
-          do k = mype_lbegin,mype_lend
-            u_pole_n_r4(:, k) = d4r4(:,            1, k)
-            u_pole_s_r4(:, k) = d4r4(:, sgrid%nlat-2, k)
-          end do
-        else if (trim(mype_varname) == 'vgrd') then
-          do k = mype_lbegin,mype_lend
-            v_pole_n_r4(:, k) = d4r4(:,            1, k)
-            v_pole_s_r4(:, k) = d4r4(:, sgrid%nlat-2, k)
-          end do
-        end if
 
-        ! Perform vector pole interpolation (fillpoles_v_nc_)
-        if (uv_comm /= MPI_COMM_NULL) then
-          call MPI_Allreduce(MPI_IN_PLACE, u_pole_n_r4, sgrid%nlon * sgrid%nsig, MPI_REAL, MPI_SUM, uv_comm, ierr)
-          call MPI_Allreduce(MPI_IN_PLACE, u_pole_s_r4, sgrid%nlon * sgrid%nsig, MPI_REAL, MPI_SUM, uv_comm, ierr)
-          call MPI_Allreduce(MPI_IN_PLACE, v_pole_n_r4, sgrid%nlon * sgrid%nsig, MPI_REAL, MPI_SUM, uv_comm, ierr)
-          call MPI_Allreduce(MPI_IN_PLACE, v_pole_s_r4, sgrid%nlon * sgrid%nsig, MPI_REAL, MPI_SUM, uv_comm, ierr)
+        ! Cache-blocked OpenMP transpose + N->S latitude flip
+        !$omp parallel do collapse(2) schedule(static) private(k, j_blk, i_blk, j, i)
+        do k = mype_lbegin, mype_lend
+          do j_blk = 1, sgrid%nlat - 2, TILE_B
+            do i_blk = 1, sgrid%nlon, TILE_B
+              do j = j_blk, min(j_blk + TILE_B - 1, sgrid%nlat - 2)
+                do i = i_blk, min(i_blk + TILE_B - 1, sgrid%nlon)
+                  d4r4_t(sgrid%nlat - j, i, k) = d4r4(i, j, k)
+                enddo
+              enddo
+            enddo
+          enddo
+        enddo
+        !$omp end parallel do
 
-          rnlon_r4 = 1.0 / real(sgrid%nlon, 4)
-        
+        if (partner_uv_world == MPI_PROC_NULL) then
+          ! Scalar poles & halos (bit-for-bit identical sequential sum over longitude per level k)
+          rnlon_r4 = 1.0_4 / real(sgrid%nlon, 4)
+          !$omp parallel do schedule(static) private(k, j, sums_f, sumn_f)
           do k = mype_lbegin, mype_lend
+            sums_f = sum(d4r4(:, sgrid%nlat-2, k)) * rnlon_r4
+            sumn_f = sum(d4r4(:,            1, k)) * rnlon_r4
+            do j = 1, sgrid%nlon
+              d4r4_t(         1, j, k) = sums_f
+              d4r4_t(sgrid%nlat, j, k) = sumn_f
+            enddo
+            d4r4_t(:,            0, k) = d4r4_t(:, sgrid%nlon, k)
+            d4r4_t(:, sgrid%nlon+1, k) = d4r4_t(:,          1, k)
+            d4r4_t(           0, :, k) = d4r4_t(         1, :, k)
+            d4r4_t(sgrid%nlat+1, :, k) = d4r4_t(sgrid%nlat, :, k)
+          enddo
+          !$omp end parallel do
+        else
+          ! Pairwise U <-> V pole row exchange (replaces 4 x 76-rank MPI_Allreduces with 1 Sendrecv!)
+          do k = mype_lbegin, mype_lend
+            ii = k - mype_lbegin + 1
+            uv_send_r4(:, 2*ii - 1) = d4r4(:,            1, k)  ! North row
+            uv_send_r4(:, 2*ii    ) = d4r4(:, sgrid%nlat-2, k)  ! South row
+          enddo
+
+          call MPI_Sendrecv(uv_send_r4, size(uv_send_r4), MPI_REAL, partner_uv_world, TAG_UV, &
+                            uv_recv_r4, size(uv_recv_r4), MPI_REAL, partner_uv_world, TAG_UV, &
+                            gsi_mpi_comm_world, MPI_STATUS_IGNORE, ierr)
+
+          rnlon_r4 = 1.0_4 / real(sgrid%nlon, 4)
+          !$omp parallel do schedule(static) private(k, ii, j, polnu_r4, polnv_r4, polsu_r4, polsv_r4)
+          do k = mype_lbegin, mype_lend
+            ii = k - mype_lbegin + 1
             polnu_r4 = 0.0_4; polnv_r4 = 0.0_4
             polsu_r4 = 0.0_4; polsv_r4 = 0.0_4
 
-            ! Match BASELINE accumulation order exactly
-            do j = 1, sgrid%nlon
-              polnu_r4 = polnu_r4 + u_pole_n_r4(j, k)*clons(j) - v_pole_n_r4(j, k)*slons(j)
-              polnv_r4 = polnv_r4 + u_pole_n_r4(j, k)*slons(j) + v_pole_n_r4(j, k)*clons(j)
-              polsu_r4 = polsu_r4 + u_pole_s_r4(j, k)*clons(j) + v_pole_s_r4(j, k)*slons(j)
-              polsv_r4 = polsv_r4 + u_pole_s_r4(j, k)*slons(j) - v_pole_s_r4(j, k)*clons(j)
-            enddo
-
-            polnu_r4 = polnu_r4 * rnlon_r4; polnv_r4 = polnv_r4 * rnlon_r4
-            polsu_r4 = polsu_r4 * rnlon_r4; polsv_r4 = polsv_r4 * rnlon_r4
-
-            ! Overwrite the global pre-scatter buffer poles
-            do j = 1, sgrid%nlon
-              if (trim(mype_varname) == 'ugrd') then
-                d4r4_t(sgrid%nlat, j, k) =  polnu_r4*clons(j) + polnv_r4*slons(j)
-                d4r4_t(         1, j, k) =  polsu_r4*clons(j) + polsv_r4*slons(j)
-              else if (trim(mype_varname) == 'vgrd') then
+            if (trim(mype_varname) == 'ugrd') then
+              ! uv_send = U, uv_recv = V (exact baseline accumulation order!)
+              do j = 1, sgrid%nlon
+                polnu_r4 = polnu_r4 + uv_send_r4(j, 2*ii-1)*clons(j) - uv_recv_r4(j, 2*ii-1)*slons(j)
+                polnv_r4 = polnv_r4 + uv_send_r4(j, 2*ii-1)*slons(j) + uv_recv_r4(j, 2*ii-1)*clons(j)
+                polsu_r4 = polsu_r4 + uv_send_r4(j, 2*ii  )*clons(j) + uv_recv_r4(j, 2*ii  )*slons(j)
+                polsv_r4 = polsv_r4 + uv_send_r4(j, 2*ii  )*slons(j) - uv_recv_r4(j, 2*ii  )*clons(j)
+              enddo
+              polnu_r4 = polnu_r4 * rnlon_r4; polnv_r4 = polnv_r4 * rnlon_r4
+              polsu_r4 = polsu_r4 * rnlon_r4; polsv_r4 = polsv_r4 * rnlon_r4
+              do j = 1, sgrid%nlon
+                d4r4_t(sgrid%nlat, j, k) = polnu_r4*clons(j) + polnv_r4*slons(j)
+                d4r4_t(         1, j, k) = polsu_r4*clons(j) + polsv_r4*slons(j)
+              enddo
+            else  ! 'vgrd': uv_recv = U, uv_send = V
+              do j = 1, sgrid%nlon
+                polnu_r4 = polnu_r4 + uv_recv_r4(j, 2*ii-1)*clons(j) - uv_send_r4(j, 2*ii-1)*slons(j)
+                polnv_r4 = polnv_r4 + uv_recv_r4(j, 2*ii-1)*slons(j) + uv_send_r4(j, 2*ii-1)*clons(j)
+                polsu_r4 = polsu_r4 + uv_recv_r4(j, 2*ii  )*clons(j) + uv_send_r4(j, 2*ii  )*slons(j)
+                polsv_r4 = polsv_r4 + uv_recv_r4(j, 2*ii  )*slons(j) - uv_send_r4(j, 2*ii  )*clons(j)
+              enddo
+              polnu_r4 = polnu_r4 * rnlon_r4; polnv_r4 = polnv_r4 * rnlon_r4
+              polsu_r4 = polsu_r4 * rnlon_r4; polsv_r4 = polsv_r4 * rnlon_r4
+              do j = 1, sgrid%nlon
                 d4r4_t(sgrid%nlat, j, k) = -polnu_r4*slons(j) + polnv_r4*clons(j)
                 d4r4_t(         1, j, k) =  polsu_r4*slons(j) - polsv_r4*clons(j)
-              end if
-            enddo
+              enddo
+            endif
 
-            ! Re-apply East/West periodic wrap for the updated pole rows
-            d4r4_t(sgrid%nlat,            0, k) = d4r4_t(sgrid%nlat, sgrid%nlon, k)
-            d4r4_t(sgrid%nlat, sgrid%nlon+1, k) = d4r4_t(sgrid%nlat,          1, k)
-            d4r4_t(         1,            0, k) = d4r4_t(         1, sgrid%nlon, k)
-            d4r4_t(         1, sgrid%nlon+1, k) = d4r4_t(         1,          1, k)
-
-            ! Re-apply North/South outward halo copies
-            d4r4_t(sgrid%nlat+1, :, k) = d4r4_t(sgrid%nlat, :, k)
+            ! Periodic E/W wraps & N/S outward halo copies
+            d4r4_t(:,            0, k) = d4r4_t(:, sgrid%nlon, k)
+            d4r4_t(:, sgrid%nlon+1, k) = d4r4_t(:,          1, k)
             d4r4_t(           0, :, k) = d4r4_t(         1, :, k)
-          end do
-        end if
-      elseif(mype_vartype==NF90_DOUBLE .and. r_kind == c_double) then
-        write(6,'(a)')'read_gfsens_new_: NF90_DOUBLE/c_double scenario not fully implemented'
-        call mpi_abort(gsi_mpi_comm_world,121,ierr)
-
-          ! Add north and south poles, transpose horizontally and then invert first dimension (North/South)
-          do k = mype_lbegin,mype_lend
-            do j=1,sgrid%nlat-2
-              do i=1,sgrid%nlon
-                d4r8_t(sgrid%nlat-j, i,k) = d4r8(i,j,k)
-              end do
-            end do
-
-            !call fillpoles_s_nc_(d4r8_t(:,:,kk), sgrid%nlon, sgrid%nlat)
-            sums_d = sum(d4r8(:, sgrid%nlat-2, k)) / real(sgrid%nlon,r_kind)
-            sumn_d = sum(d4r8(:,            1, k)) / real(sgrid%nlon,r_kind)
-            ! Apply to the poles (rows 1 and nlat)
-            do i = 1, sgrid%nlon
-              d4r8_t(         1, i, k) = sums_d
-              d4r8_t(sgrid%nlat, i, k) = sumn_d
-            end do
-
-            ! Periodic Longitude Wraps (East/West Halos)
-            d4r8_t(:,            0, k) = d4r8_t(:, sgrid%nlon, k)
-            d4r8_t(:, sgrid%nlon+1, k) = d4r8_t(:,          1, k)
-          
-            ! Latitude outward copies (North/South Halos)
-            d4r8_t(           0, :, k) = d4r8_t(         1, :, k)
-            d4r8_t(sgrid%nlat+1, :, k) = d4r8_t(sgrid%nlat, :, k)
+            d4r4_t(sgrid%nlat+1, :, k) = d4r4_t(sgrid%nlat, :, k)
           enddo
-      elseif(mype_vartype==NF90_DOUBLE .and. r_kind == c_float) then
-        write(6,'(a)')'read_gfsens_new_: Mixed NF90_DOUBLE/c_float scenario not fully implemented'
-        call mpi_abort(gsi_mpi_comm_world,121,ierr)
-
-          ! Add north and south poles, transpose horizontally and then invert first (latitude) dimension (North/South)
-          do k = mype_lbegin,mype_lend
-            do j=1,sgrid%nlat-2
-              do i=1,sgrid%nlon
-                d4r4_t(sgrid%nlat-j, i,k) = d4r4(i,j,k)
-              end do
-            end do
-
-            !call fillpoles_s_nc_(d4r4_t(:,:,kk), sgrid%nlon, sgrid%nlat)
-            sums_f = sum(d4r4(:, sgrid%nlat-2, k)) / real(sgrid%nlon,r_kind)
-            sumn_f = sum(d4r4(:,            1, k)) / real(sgrid%nlon,r_kind)
-            ! Apply to the poles (rows 1 and nlat)
-            do i = 1, sgrid%nlon
-              d4r4_t(         1, i, k) = sums_f
-              d4r4_t(sgrid%nlat, i, k) = sumn_f
-            end do
-          enddo
-
-          ! Periodic Longitude Wraps (East/West Halos)
-          d4r4_t(:,            0, k) = d4r4_t(:, sgrid%nlon, k)
-          d4r4_t(:, sgrid%nlon+1, k) = d4r4_t(:,            1, k)
-          
-          ! Latitude outward copies (North/South Halos)
-          d4r4_t(           0, :, k) = d4r4_t(         1, :, k)
-          d4r4_t(sgrid%nlat+1, :, k) = d4r4_t(sgrid%nlat, :, k)
+          !$omp end parallel do
+        endif
       endif
+
       te3 = MPI_Wtime()
-      times(3) = times(3) + (te3-te2)
-    endif ! read_comm
-    call MPI_Barrier(gsi_mpi_comm_world,ierr)
+      times(3) = times(3) + (te3 - te2)
+    endif
 
-    ! Scatter file data to all ranks and convert to application type as needed
-    ! ------------------------------------------------------------------------
+    ! Build combined slab maps for all n_active_in_pass members in this pass
+    ! Interleave by level across active member groups so all groups send concurrently in every batch!
+    ntotallev_pass = n_active_in_pass * ntotallev_one
+    l = 0
+    do k = 1, ntotallev_one
+      do g = 0, n_active_in_pass - 1
+        l = l + 1
+        PassLevelToMember(l) = g + 1
+        PassLevelToProc(l)   = spread_to_world(g * ranks_per_group + BaseLevelToGroupRank(k))
+        PassLevelToVar(l)    = BaseLevelToVar(k)
+        PassLevelToLev(l)    = BaseLevelToLev(k)
+      enddo
+    enddo
+
+    ! Scatter all n_active_in_pass ensemble members in one double-buffered run!
+    ! Note: No MPI_Barrier needed before scatter; MPI_Iscatterv synchronizes naturally per batch.
     tb4 = MPI_Wtime()
-    if(mype==0) write(*,*) 'Scatter ensemble member =', iens
-    call TwoPhaseScatter_run(tpds, sgrid, xx(iens), mype_lbegin, ntotallev, batch_size, &
-                             LevelToProcMap, LevelToVariableMap, LevelToLevelMap, &
-                             VarToVarMap, nc_vartype, bundle_is_2d, bundle_true_idx, &
-                             d4r4_t, d4r8_t)
+    if (mype == 0) write(*,'("Scatter ensemble members ",I0," to ",I0)') pass_base, pass_end
+    call TwoPhaseScatter_run_multi(tpds, sgrid, xx(pass_base:pass_end), mype_lbegin, ntotallev_pass, &
+                                   batch_size, PassLevelToMember(1:ntotallev_pass), &
+                                   PassLevelToProc(1:ntotallev_pass), PassLevelToVar(1:ntotallev_pass), &
+                                   PassLevelToLev(1:ntotallev_pass), VarToVarMap, nc_vartype, &
+                                   bundle_is_2d, bundle_true_idx, d4r4_t, d4r8_t)
     te4 = MPI_Wtime()
-    times(4) = times(4) + (te4-tb4)
-  enddo ! iens
+    times(4) = times(4) + (te4 - tb4)
+  enddo
 
-  ! Hack to reamin consistent with current global case
-  id_sst=0
+  ! Zero 'sst' if present in xx
+  id_sst = 0
   do j = 1, xx(1)%n2d
     if (trim(xx(1)%r2(j)%shortname) == 'sst') id_sst = j
   enddo
-
   if (id_sst > 0) then
-    do iens=1,ens_count
-      xx(iens)%r2(id_sst)%q(:,:) = 0.0
+    do iens = 1, ens_count
+      !$omp parallel workshare
+      xx(iens)%r2(id_sst)%q(:,:) = 0.0_r_kind
+      !$omp end parallel workshare
     enddo
   endif
 
-  ! Deallocate temporary arrays
-  if (MPI_COMM_NULL /= read_comm) then
-    if(allocated(d4r4)) deallocate(d4r4)
-    if(allocated(d4r4_t)) deallocate(d4r4_t)
-    if(allocated(d4r8)) deallocate(d4r8)
-    if(allocated(d4r8_t)) deallocate(d4r8_t)
-  endif
-
-  if(allocated(nlev)) deallocate(nlev)
-
-! Deallocate MPI and File Control arrays
-  if (allocated(reqs_p1)) deallocate(reqs_p1, reqs_p2)
-  if (allocated(FileNamesToProcess)) deallocate(FileNamesToProcess)
-  if (allocated(nc_vartype)) deallocate(nc_vartype)
-
-  ! Deallocate Level and Variable Mapping Dictionaries
-  if (allocated(LevelToProcMap)) deallocate(LevelToProcMap)
-  if (allocated(LevelToVariableMap)) deallocate(LevelToVariableMap)
-  if (allocated(LevelToLevelMap)) deallocate(LevelToLevelMap)
-  if (allocated(VarToVarMap)) deallocate(VarToVarMap)
-
-  deallocate(bundle_vars)
-  deallocate(bundle_is_2d, bundle_true_idx)
-
-  ! Deallocate Vector Pole Math Arrays
-  if (allocated(clons)) deallocate(clons, slons)
-
   call TwoPhaseScatter_delete(tpds)
+  if (allocated(d4r4))       deallocate(d4r4)
+  if (allocated(d4r4_t))     deallocate(d4r4_t)
+  if (allocated(d4r8))       deallocate(d4r8)
+  if (allocated(d4r8_t))     deallocate(d4r8_t)
+  if (allocated(q_chunk_r4)) deallocate(q_chunk_r4)
+  if (allocated(uv_send_r4)) deallocate(uv_send_r4, uv_recv_r4)
+  deallocate(clons, slons, spread_to_world)
+  deallocate(bundle_vars, varnames, bundle_is_2d, bundle_true_idx, var_fileid, nlevpervar, nc_vartype, VarToVarMap)
+  deallocate(BaseLevelToGroupRank, BaseLevelToVar, BaseLevelToLev)
+  deallocate(PassLevelToMember, PassLevelToProc, PassLevelToVar, PassLevelToLev)
 
   te5 = MPI_Wtime()
-  times(5) = te5-tb5
+  times(5) = te5 - tb5
   call MPI_Reduce(times, walltime, size(times), MPI_DOUBLE_PRECISION, MPI_MAX, 0, gsi_mpi_comm_world, ierr)
   if (mype == 0) write(*,'(A,6F12.6)') 'read_gfsens_new_: Walltime ', walltime, sum(walltime(1:4))
 
@@ -1034,7 +809,7 @@ subroutine read_gfsens_new_(sgrid, xx, filename, npe, mype)
      enddo
   end subroutine compute_loncs_nc_
 
-end subroutine read_gfsens_new_
+end subroutine read_gfsens_multimember_
 
 subroutine read_gfsens_(sgrid, xx, filename, npe, mype, root, nreaders)
 !$$$ subprogram documentation block

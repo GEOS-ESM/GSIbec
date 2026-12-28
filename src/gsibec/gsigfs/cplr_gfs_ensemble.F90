@@ -205,7 +205,8 @@ subroutine get_gfs_Nens(this, grd, members, nymd, nhms, tau, atm_bundle, iret)
 !     iret       - return code (0 = success)
 !
 !$$$
-use m_mpimod, only: mype
+use mpi, only: MPI_LOGICAL, MPI_LAND
+use m_mpimod, only: mype, gsi_mpi_comm_world
 use m_kinds, only: i_kind, r_kind
 use general_sub2grid_mod, only: sub2grid_info
 use gsi_bundlemod, only: gsi_grid
@@ -230,7 +231,8 @@ type(gsi_bundle),    intent(inout) :: atm_bundle(:)
 
 character(len=*), parameter :: myname_ = myname//'::get_gfs_Nens'
 character(len=40) :: evar
-integer(i_kind) :: istatus, ii, ier, mm
+integer(i_kind) :: istatus, ii, ier, mm, kk, ierr_mpi
+logical :: can_read_direct_local, can_read_direct
 logical, save :: first = .true.
 real(r_kind), pointer, dimension(:,:  ) :: iptr2d
 real(r_kind), pointer, dimension(:,:,:) :: iptr3d
@@ -263,58 +265,110 @@ if (.not. uv_hyb_ens) then
    call stop2(999)
 endif
 
-! Create temporary bundles
-call gsi_gridcreate(grid, grd%lat2, grd%lon2, grd%nsig)
-allocate(flds(members))
-do mm = 1, members
-   call gsi_bundlecreate(flds(mm), grid, 'gfs ensemble member', istatus, &
-                         names2d=cvars2d, names3d=cvars3d)
-   if (istatus /= 0) then
-      if (mype == 0) write(6,'(a)') myname_//': trouble creating temporary bundle'
-      call stop2(999)
-   endif
-enddo
+! Check whether atm_bundle(1:members) already has all required 2D/3D fields
+! allocated on (grd%lat2, grd%lon2, grd%nsig) so state_get can scatter
+! directly into atm_bundle without allocating/copying flds(1:members).
+! Even more general check: validate every field actually inside atm_bundle(mm)
+can_read_direct_local = (size(atm_bundle) >= members)
+if (can_read_direct_local) then
+   do mm = 1, members
+      if (atm_bundle(mm)%n2d + atm_bundle(mm)%n3d <= 0) then
+         can_read_direct_local = .false.; exit
+      endif
+      do ii = 1, atm_bundle(mm)%n2d
+         if (.not. associated(atm_bundle(mm)%r2(ii)%q)) then
+            can_read_direct_local = .false.; exit
+         endif
+         if (size(atm_bundle(mm)%r2(ii)%q, 1) /= grd%lat2 .or. &
+             size(atm_bundle(mm)%r2(ii)%q, 2) /= grd%lon2) then
+            can_read_direct_local = .false.; exit
+         endif
+      enddo
+      if (.not. can_read_direct_local) exit
+      do ii = 1, atm_bundle(mm)%n3d
+         if (.not. associated(atm_bundle(mm)%r3(ii)%q)) then
+            can_read_direct_local = .false.; exit
+         endif
+         if (size(atm_bundle(mm)%r3(ii)%q, 1) /= grd%lat2 .or. &
+             size(atm_bundle(mm)%r3(ii)%q, 2) /= grd%lon2 .or. &
+             size(atm_bundle(mm)%r3(ii)%q, 3) /= grd%nsig) then
+            can_read_direct_local = .false.; exit
+         endif
+      enddo
+      if (.not. can_read_direct_local) exit
+   enddo
+endif
 
-! Read all members at once
-call state_get(flds, grd, nymd, nhms, tau=tau)
+! Ensure all MPI ranks take the same branch
+call MPI_Allreduce(can_read_direct_local, can_read_direct, 1, MPI_LOGICAL, &
+                   MPI_LAND, gsi_mpi_comm_world, ierr_mpi)
 
-! Copy fields from flds to atm_bundle for each member
-do mm = 1, members
-   do ii = 1, nc2d
-      evar = trim(cvars2d(ii))
-      call gsi_bundlegetpointer(flds(mm),       evar, iptr2d, istatus)
-      call gsi_bundlegetpointer(atm_bundle(mm), evar, optr2d, ier)
-      if (istatus == 0 .and. ier == 0) then
-         optr2d = iptr2d
-      else
-         if (ier /= 0 .and. mype == 0) &
-            write(6,'(a,a)') myname_//': 2d field not in ens CV: ', trim(evar)
-         if (istatus /= 0 .and. mype == 0) &
-            write(6,'(a,a)') myname_//': 2d field not in member file: ', trim(evar)
+if (can_read_direct) then
+   ! Fast path: scatter directly into atm_bundle(1:members) (zero duplicate RAM or copy)
+   if (mype == 0) write(6,'(a)') myname_//': scattering ensemble directly into atm_bundle'
+   call state_get(atm_bundle(1:members), grd, nymd, nhms, tau=tau)
+else
+   ! Fallback path: create temporary flds(1:members), read, and copy matching fields
+   if (mype == 0) write(6,'(a)') myname_//': using temporary flds bundle fallback'
+   call gsi_gridcreate(grid, grd%lat2, grd%lon2, grd%nsig)
+   allocate(flds(members))
+   do mm = 1, members
+      call gsi_bundlecreate(flds(mm), grid, 'gfs ensemble member', istatus, &
+                            names2d=cvars2d, names3d=cvars3d)
+      if (istatus /= 0) then
+         if (mype == 0) write(6,'(a)') myname_//': trouble creating temporary bundle'
+         call stop2(999)
       endif
    enddo
-   do ii = 1, nc3d
-      evar = trim(cvars3d(ii))
-      call gsi_bundlegetpointer(atm_bundle(mm), evar, optr3d, ier)
-      call gsi_bundlegetpointer(flds(mm),       evar, iptr3d, istatus)
-      if (istatus == 0 .and. ier == 0) then
-         optr3d = iptr3d
-      else
-         if (ier /= 0 .and. mype == 0) &
-            write(6,'(a,a)') myname_//': 3d field not in ens CV: ', trim(evar)
-         if (istatus /= 0 .and. mype == 0) &
-            write(6,'(a,a)') myname_//': 3d field not in member file: ', trim(evar)
-      endif
+
+   ! Read all members at once into flds
+   call state_get(flds, grd, nymd, nhms, tau=tau)
+
+   ! Copy fields from flds to atm_bundle for each member
+   do mm = 1, members
+      do ii = 1, nc2d
+         evar = trim(cvars2d(ii))
+         call gsi_bundlegetpointer(flds(mm),       evar, iptr2d, istatus)
+         call gsi_bundlegetpointer(atm_bundle(mm), evar, optr2d, ier)
+         if (istatus == 0 .and. ier == 0) then
+            !$omp parallel workshare
+            optr2d = iptr2d
+            !$omp end parallel workshare
+         else
+            if (ier /= 0 .and. mype == 0) &
+               write(6,'(a,a)') myname_//': 2d field not in ens CV: ', trim(evar)
+            if (istatus /= 0 .and. mype == 0) &
+               write(6,'(a,a)') myname_//': 2d field not in member file: ', trim(evar)
+         endif
+      enddo
+      do ii = 1, nc3d
+         evar = trim(cvars3d(ii))
+         call gsi_bundlegetpointer(atm_bundle(mm), evar, optr3d, ier)
+         call gsi_bundlegetpointer(flds(mm),       evar, iptr3d, istatus)
+         if (istatus == 0 .and. ier == 0) then
+            !$omp parallel do schedule(static) private(kk)
+            do kk = 1, size(optr3d, 3)
+               optr3d(:,:,kk) = iptr3d(:,:,kk)
+            enddo
+            !$omp end parallel do
+         else
+            if (ier /= 0 .and. mype == 0) &
+               write(6,'(a,a)') myname_//': 3d field not in ens CV: ', trim(evar)
+            if (istatus /= 0 .and. mype == 0) &
+               write(6,'(a,a)') myname_//': 3d field not in member file: ', trim(evar)
+         endif
+      enddo
    enddo
-enddo
+
+   ! Clean up temporary bundles
+   do mm = members, 1, -1
+      call gsi_bundledestroy(flds(mm))
+   enddo
+   deallocate(flds)
+endif
+
 iret = 0  ! Fields not found in ens CV or member file are skipped (warned above);
           ! follow GEOS pattern of not treating missing optional fields as fatal.
-
-! Clean up
-do mm = members, 1, -1
-   call gsi_bundledestroy(flds(mm))
-enddo
-deallocate(flds)
 
 end subroutine get_gfs_Nens
 
