@@ -14,7 +14,7 @@ module general_sub2grid_mod
 
    use, intrinsic :: iso_c_binding
    use omp_lib, only: omp_get_max_threads
-   use m_kinds, only: r_double,i_kind,i_long,r_single,r_kind
+   use m_kinds, only: r_double,i_kind,i_long,i_llong,r_single,r_kind
 
    implicit none
 
@@ -36,6 +36,8 @@ module general_sub2grid_mod
    public :: general_sub2grid_has_mpi4
    public :: gsi_persist_alloc_bytes
    public :: gsi_persist_free_bytes
+   public :: general_sub2grid_get_sendbuf_1d_r8
+   public :: general_sub2grid_from_sendbuf_r8
 ! set passed variables to public
    public :: sub2grid_info
    public :: general_deter_subdomain_withLayout ! TEMPORARY _RT
@@ -1415,26 +1417,105 @@ module general_sub2grid_mod
       call general_sub2grid_r_double_rank4(s,sub_vars_r4,grid_vars)
    end subroutine general_sub2grid_r_double_rank14
 
-   subroutine general_sub2grid_r_double_rank4(s,sub_vars,grid_vars)
+   subroutine general_sub2grid_get_sendbuf_1d_r8(s, ptr_1d)
+      implicit none
+      type(sub2grid_info), intent(in) :: s
+      real(r_double), pointer, contiguous, intent(out) :: ptr_1d(:)
+      integer(i_llong) :: tot_elems
+
+      if (.not. associated(s%ws)) then
+         ptr_1d => null()
+         return
+      end if
+      if (.not. c_associated(s%ws%c_sub_vars0_r8)) call ensure_pinned_r8_(s, .false.)
+      tot_elems = int(max(1, s%inner_vars), i_llong) * int(max(1, s%lat1), i_llong) * &
+                  int(max(1, s%lon1), i_llong)       * int(max(1, s%num_fields), i_llong)
+      call c_f_pointer(s%ws%c_sub_vars0_r8, ptr_1d, [tot_elems])
+   end subroutine general_sub2grid_get_sendbuf_1d_r8
+
+   subroutine general_sub2grid_from_sendbuf_r8(s, grid_vars)
       use m_mpimod, only: gsi_mpi_comm_world
+      implicit none
+
+      type(sub2grid_info), intent(in   ) :: s
+      real(r_double),      intent(  out) :: grid_vars(s%inner_vars,s%nlat,s%nlon,s%kbegin_loc:s%kend_alloc)
+
+      integer(i_long) :: ioff, base
+      integer(i_kind) :: i, j, k, n, ii, i0, j0, ni, nj, ierror
+      integer(c_int)  :: rc
+
+      if (s%num_fields <= 0) return
+      if (.not. c_associated(s%ws%c_sub_vars0_r8)) call ensure_pinned_r8_(s, .false.)
+
+      ! 1. Execute selected communication backend from pre-filled s%ws%sub_vars0_r8
+      if (s%ws%comm_mode >= GSI_COMM_PERSIST_P2P .and. c_associated(s%ws%req_s2g_r8)) then
+         rc = gsi_persist_exec_f(s%ws%req_s2g_r8)
+      else
+         call mpi_alltoallv(s%ws%sub_vars0_r8,s%recvcounts,s%rdispls,s%ws%mpi_type_r8, &
+                            s%ws%work_r8,s%sendcounts,s%sdispls,s%ws%mpi_type_r8,gsi_mpi_comm_world,ierror)
+      end if
+
+      ! 2. Direct contiguous 2D rectangle unpack with collapse(2) OpenMP balance
+      if (s%nlevs_loc > 0) then
+         if (s%inner_vars == 1) then
+            !$omp parallel do collapse(2) schedule(static) private(k,n,j,i,ioff,base,i0,j0,ni,nj)
+            do k = s%kbegin_loc, s%kend_loc
+               do n = 1, s%npe
+                  ioff = s%peer_work_off_g(n) + int(k - s%kbegin_loc, i_long) * int(s%ijn(n), i_long)
+                  i0   = s%istart(n) - 1
+                  j0   = s%jstart(n) - 1
+                  ni   = s%ilat1(n)
+                  nj   = s%jlon1(n)
+                  do j = 1, nj
+                     base = ioff + int(j - 1, i_long) * int(ni, i_long)
+                     !DIR$ IVDEP
+                     do i = 1, ni
+                        grid_vars(1, i0 + i, j0 + j, k) = s%ws%work_r8(1, base + i)
+                     end do
+                  end do
+               end do
+            end do
+         else
+            !$omp parallel do collapse(2) schedule(static) private(k,n,j,i,ii,ioff,base,i0,j0,ni,nj)
+            do k = s%kbegin_loc, s%kend_loc
+               do n = 1, s%npe
+                  ioff = s%peer_work_off_g(n) + int(k - s%kbegin_loc, i_long) * int(s%ijn(n), i_long)
+                  i0   = s%istart(n) - 1
+                  j0   = s%jstart(n) - 1
+                  ni   = s%ilat1(n)
+                  nj   = s%jlon1(n)
+                  do j = 1, nj
+                     base = ioff + int(j - 1, i_long) * int(ni, i_long)
+                     do i = 1, ni
+                        do ii = 1, s%inner_vars
+                           grid_vars(ii, i0 + i, j0 + j, k) = s%ws%work_r8(ii, base + i)
+                        end do
+                     end do
+                  end do
+               end do
+            end do
+         end if
+      end if
+   end subroutine general_sub2grid_from_sendbuf_r8
+
+   subroutine general_sub2grid_r_double_rank4(s,sub_vars,grid_vars)
       implicit none
 
       type(sub2grid_info),intent(in   ) :: s
       real(r_double),     intent(in   ) :: sub_vars(s%inner_vars,s%lat2,s%lon2,s%num_fields)
       real(r_double),     intent(  out) :: grid_vars(s%inner_vars,s%nlat,s%nlon,s%kbegin_loc:s%kend_alloc)
 
-      integer(i_long) :: ioff, isp
-      integer(i_kind) :: i, j, k, n, ii, nthr, ierror
-      integer(c_int)  :: rc
+      integer(i_kind) :: i, j, k, ii
 
       if (s%num_fields <= 0) return
       if (.not. c_associated(s%ws%c_sub_vars0_r8)) call ensure_pinned_r8_(s, .false.)
 
-      ! 1. Static k-scheduled OpenMP Halo Stripping (2D SIMD slice fusion)
+      ! 1. Static k-scheduled OpenMP Halo Stripping
       if (s%inner_vars == 1) then
          !$omp parallel do schedule(static) private(k,j,i)
          do k = 1, s%num_fields
             do j = 2, s%lon2 - 1
+               !DIR$ IVDEP
                do i = 2, s%lat2 - 1
                   s%ws%sub_vars0_r8(1, i-1, j-1, k) = sub_vars(1, i, j, k)
                end do
@@ -1453,71 +1534,8 @@ module general_sub2grid_mod
          end do
       end if
 
-      ! 2. Execute selected communication backend
-      if (s%ws%comm_mode >= GSI_COMM_PERSIST_P2P .and. c_associated(s%ws%req_s2g_r8)) then
-         rc = gsi_persist_exec_f(s%ws%req_s2g_r8)
-      else
-         call mpi_alltoallv(s%ws%sub_vars0_r8,s%recvcounts,s%rdispls,s%ws%mpi_type_r8, &
-                            s%ws%work_r8,s%sendcounts,s%sdispls,s%ws%mpi_type_r8,gsi_mpi_comm_world,ierror)
-      end if
-
-      ! 3. Two-Regime Zero-LUT OpenMP Unpack
-      if (s%nlevs_loc > 0) then
-         nthr = omp_get_max_threads()
-         if (s%inner_vars == 1) then
-            if (s%nlevs_loc >= nthr) then
-               !$omp parallel do schedule(static) private(k,n,i,ioff,isp)
-               do k = s%kbegin_loc, s%kend_loc
-                  do n = 1, s%npe
-                     ioff = s%peer_work_off_g(n) + int(k - s%kbegin_loc, i_long) * int(s%ijn(n), i_long)
-                     isp  = int(s%displs_g(n), i_long)
-                     do i = 1, s%ijn(n)
-                        grid_vars(1, s%ltosi(isp + i), s%ltosj(isp + i), k) = s%ws%work_r8(1, ioff + i)
-                     end do
-                  end do
-               end do
-            else
-               !$omp parallel do collapse(2) schedule(static) private(n,k,i,ioff,isp)
-               do n = 1, s%npe
-                  do k = s%kbegin_loc, s%kend_loc
-                     ioff = s%peer_work_off_g(n) + int(k - s%kbegin_loc, i_long) * int(s%ijn(n), i_long)
-                     isp  = int(s%displs_g(n), i_long)
-                     do i = 1, s%ijn(n)
-                        grid_vars(1, s%ltosi(isp + i), s%ltosj(isp + i), k) = s%ws%work_r8(1, ioff + i)
-                     end do
-                  end do
-               end do
-            end if
-         else
-            if (s%nlevs_loc >= nthr) then
-               !$omp parallel do schedule(static) private(k,n,i,ii,ioff,isp)
-               do k = s%kbegin_loc, s%kend_loc
-                  do n = 1, s%npe
-                     ioff = s%peer_work_off_g(n) + int(k - s%kbegin_loc, i_long) * int(s%ijn(n), i_long)
-                     isp  = int(s%displs_g(n), i_long)
-                     do i = 1, s%ijn(n)
-                        do ii = 1, s%inner_vars
-                           grid_vars(ii, s%ltosi(isp + i), s%ltosj(isp + i), k) = s%ws%work_r8(ii, ioff + i)
-                        end do
-                     end do
-                  end do
-               end do
-            else
-               !$omp parallel do collapse(2) schedule(static) private(n,k,i,ii,ioff,isp)
-               do n = 1, s%npe
-                  do k = s%kbegin_loc, s%kend_loc
-                     ioff = s%peer_work_off_g(n) + int(k - s%kbegin_loc, i_long) * int(s%ijn(n), i_long)
-                     isp  = int(s%displs_g(n), i_long)
-                     do i = 1, s%ijn(n)
-                        do ii = 1, s%inner_vars
-                           grid_vars(ii, s%ltosi(isp + i), s%ltosj(isp + i), k) = s%ws%work_r8(ii, ioff + i)
-                        end do
-                     end do
-                  end do
-               end do
-            end if
-         end if
-      end if
+      ! 2. Communicate & unpack
+      call general_sub2grid_from_sendbuf_r8(s, grid_vars)
    end subroutine general_sub2grid_r_double_rank4
 
    subroutine general_grid2sub_r_double_rank11(s,grid_vars,sub_vars)
@@ -1563,68 +1581,53 @@ module general_sub2grid_mod
       real(r_double),         intent(in   ) :: grid_vars(s%inner_vars,s%nlat,s%nlon,s%kbegin_loc:s%kend_alloc)
       real(r_double), target, intent(  out) :: sub_vars(s%inner_vars,s%lat2,s%lon2,s%num_fields)
 
-      integer(i_long) :: ioff, isp
-      integer(i_kind) :: i, j, k, n, ii, nthr, ierror
+      integer(i_long) :: ioff, isp, base
+      integer(i_kind) :: i, j, k, n, ii, ni, ni2, nj2, i0, i_first, i_last, j_src, ierror
       integer(c_int)  :: rc
 
       if (s%num_fields <= 0) return
       if (.not. c_associated(s%ws%c_work_r8)) call ensure_pinned_r8_(s, .false.)
 
-      ! 1. Two-Regime Zero-LUT OpenMP Pack
+      ! 1. Contiguous strip pack with collapse(2) OpenMP balance
       if (s%nlevs_loc > 0) then
-         nthr = omp_get_max_threads()
          if (s%inner_vars == 1) then
-            if (s%nlevs_loc >= nthr) then
-               !$omp parallel do schedule(static) private(k,n,i,ioff,isp)
-               do k = s%kbegin_loc, s%kend_loc
-                  do n = 1, s%npe
-                     ioff = s%peer_work_off_s(n) + int(k - s%kbegin_loc, i_long) * int(s%ijn_s(n), i_long)
-                     isp  = int(s%displs_s(n), i_long)
-                     do i = 1, s%ijn_s(n)
-                        s%ws%work_r8(1, ioff + i) = grid_vars(1, s%ltosi_s(isp + i), s%ltosj_s(isp + i), k)
-                     end do
-                  end do
-               end do
-            else
-               !$omp parallel do collapse(2) schedule(static) private(n,k,i,ioff,isp)
+            !$omp parallel do collapse(2) schedule(static) &
+            !$omp private(k,n,j,i,ioff,isp,base,ni,ni2,nj2,i0,i_first,i_last,j_src)
+            do k = s%kbegin_loc, s%kend_loc
                do n = 1, s%npe
-                  do k = s%kbegin_loc, s%kend_loc
-                     ioff = s%peer_work_off_s(n) + int(k - s%kbegin_loc, i_long) * int(s%ijn_s(n), i_long)
-                     isp  = int(s%displs_s(n), i_long)
-                     do i = 1, s%ijn_s(n)
-                        s%ws%work_r8(1, ioff + i) = grid_vars(1, s%ltosi_s(isp + i), s%ltosj_s(isp + i), k)
+                  ioff    = s%peer_work_off_s(n) + int(k - s%kbegin_loc, i_long) * int(s%ijn_s(n), i_long)
+                  isp     = int(s%displs_s(n), i_long)
+                  ni      = s%ilat1(n)
+                  ni2     = ni + 2
+                  nj2     = s%jlon1(n) + 2
+                  i0      = s%istart(n) - 2
+                  i_first = s%ltosi_s(isp + 1)
+                  i_last  = s%ltosi_s(isp + ni2)
+                  do j = 1, nj2
+                     base  = ioff + int(j - 1, i_long) * int(ni2, i_long)
+                     j_src = s%ltosj_s(isp + int(j - 1, i_long) * int(ni2, i_long) + 1)
+                     s%ws%work_r8(1, base + 1) = grid_vars(1, i_first, j_src, k)
+                     !DIR$ IVDEP
+                     do i = 2, ni + 1
+                        s%ws%work_r8(1, base + i) = grid_vars(1, i0 + i, j_src, k)
                      end do
+                     s%ws%work_r8(1, base + ni2) = grid_vars(1, i_last, j_src, k)
                   end do
                end do
-            end if
+            end do
          else
-            if (s%nlevs_loc >= nthr) then
-               !$omp parallel do schedule(static) private(k,n,i,ii,ioff,isp)
-               do k = s%kbegin_loc, s%kend_loc
-                  do n = 1, s%npe
-                     ioff = s%peer_work_off_s(n) + int(k - s%kbegin_loc, i_long) * int(s%ijn_s(n), i_long)
-                     isp  = int(s%displs_s(n), i_long)
-                     do i = 1, s%ijn_s(n)
-                        do ii = 1, s%inner_vars
-                           s%ws%work_r8(ii, ioff + i) = grid_vars(ii, s%ltosi_s(isp + i), s%ltosj_s(isp + i), k)
-                        end do
-                     end do
-                  end do
-               end do
-            else
-               !$omp parallel do collapse(2) schedule(static) private(n,k,i,ii,ioff,isp)
+            !$omp parallel do collapse(2) schedule(static) private(k,n,i,ii,ioff,isp)
+            do k = s%kbegin_loc, s%kend_loc
                do n = 1, s%npe
-                  do k = s%kbegin_loc, s%kend_loc
-                     ioff = s%peer_work_off_s(n) + int(k - s%kbegin_loc, i_long) * int(s%ijn_s(n), i_long)
-                     isp  = int(s%displs_s(n), i_long)
-                     do i = 1, s%ijn_s(n)
-                        do ii = 1, s%inner_vars
-                           s%ws%work_r8(ii, ioff + i) = grid_vars(ii, s%ltosi_s(isp + i), s%ltosj_s(isp + i), k)
-                        end do
+                  ioff = s%peer_work_off_s(n) + int(k - s%kbegin_loc, i_long) * int(s%ijn_s(n), i_long)
+                  isp  = int(s%displs_s(n), i_long)
+                  do i = 1, s%ijn_s(n)
+                     do ii = 1, s%inner_vars
+                        s%ws%work_r8(ii, ioff + i) = grid_vars(ii, s%ltosi_s(isp + i), s%ltosj_s(isp + i), k)
                      end do
                   end do
                end do
-            end if
+            end do
          end if
       end if
 
