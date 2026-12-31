@@ -1,3 +1,821 @@
+module smoothrf_opt_internal_mod
+  use m_kinds, only: r_kind, i_kind
+  use constants, only: zero, one
+  use gridmod, only: nlat, nlon
+  use berror, only: ii, jj, ii1, jj1, ii2, jj2, slw, slw1, slw2, &
+       nx, ny, nr, mr, ndx, ndy, ndx2, nmix, nymx, &
+       hzscl, hswgt, nfg, nhscrf, ndeg, bl, bl2, be, table
+  use smooth_polcarf, only: polcas_opt, polcasa_opt
+  use omp_lib
+  implicit none
+  private
+  public :: smoothrf_global_opt, destroy_smoothrf_opt
+
+  ! Strip widths tuned for EPYC 7742 AVX2 registers and 512 KB per-core L2 cache
+  integer(i_kind), parameter :: JB = 8
+  integer(i_kind), parameter :: IB = 4
+
+  ! Persistent workspaces to eliminate per-call malloc/free (-heap-arrays 32)
+  logical, save :: ws_ready = .false.
+  integer(i_kind), save :: ws_nlevs = 0, ws_nth = 0, ws_nx = 0, ws_ny = 0
+  integer(i_kind), save :: ws_nfg = 0, ws_nlon = 0, ws_nr = -1, ws_ndeg = 0
+
+  real(r_kind), allocatable, save :: tr_in(:,:,:), tr_mid(:,:,:), tr_out(:,:,:)
+  real(r_kind), allocatable, save :: pol_in(:,:,:), pol_mid(:,:,:), pol_out(:,:,:)
+  real(r_kind), allocatable, save :: pol_ll(:,:,:)
+
+  ! Per-thread L1/L2 tile buffers
+  real(r_kind), allocatable, save :: tx_pin(:,:,:), tx_pout(:,:,:)
+  real(r_kind), allocatable, save :: tx_alx(:,:,:,:), tx_gap(:,:,:), tx_dep(:,:,:)
+  real(r_kind), allocatable, save :: ty_p(:,:,:), ty_p1t(:,:,:)
+  real(r_kind), allocatable, save :: ty_aly(:,:,:,:), ty_gap(:,:,:), ty_dep(:,:,:)
+
+contains
+
+  subroutine destroy_smoothrf_opt()
+    if (allocated(tr_in))   deallocate(tr_in, tr_mid, tr_out)
+    if (allocated(pol_in))  deallocate(pol_in, pol_mid, pol_out, pol_ll)
+    if (allocated(tx_pin))  deallocate(tx_pin, tx_pout, tx_alx, tx_gap, tx_dep)
+    if (allocated(ty_p))    deallocate(ty_p, ty_p1t, ty_aly, ty_gap, ty_dep)
+    ws_ready = .false.
+    ws_nlevs = 0
+  end subroutine destroy_smoothrf_opt
+
+  subroutine ensure_workspace(nlevs, nth)
+    integer(i_kind), intent(in) :: nlevs, nth
+    integer(i_kind) :: max_n1, max_n2
+    integer(i_kind) :: pad_n1, pad_n2, tid, k, pk, i, j
+
+    if (ws_ready .and. nlevs <= ws_nlevs .and. nth <= ws_nth .and. &
+        nx == ws_nx .and. ny == ws_ny .and. nfg == ws_nfg .and. &
+        nlon == ws_nlon .and. nr == ws_nr .and. ndeg == ws_ndeg) return
+
+    call destroy_smoothrf_opt()
+
+    max_n1 = max(ny, nfg)
+    max_n2 = max(nx, nfg)
+
+    ! Pad per-thread scratch extents to 4 KB OS page multiples (512 real*8 = 4096 B)
+    pad_n1 = ((max_n1 + 63) / 64) * 64
+    pad_n2 = ((max_n2 + 127) / 128) * 128
+
+    allocate(tr_in(ny, nx, nlevs), tr_mid(ny, nx, nlevs), tr_out(ny, nx, nlevs))
+    allocate(pol_in(nfg, nfg, 2*nlevs), pol_mid(nfg, nfg, 2*nlevs), pol_out(nfg, nfg, 2*nlevs))
+    allocate(pol_ll(nlon+1, 0:nr, 2*nlevs))
+
+    allocate(tx_pin(JB, pad_n1, nth), tx_pout(JB, pad_n1, nth))
+    allocate(tx_alx(JB, ndeg, pad_n1, nth))
+    allocate(tx_gap(JB, max(ndeg, 64), nth), tx_dep(JB, max(ndeg, 64), nth))
+
+    allocate(ty_p(IB, pad_n2, nth), ty_p1t(IB, pad_n2, nth))
+    ! Note: ndeg is index 2 so (1:IB, 1:ndeg, 1:n2) is contiguous for any n2 <= pad_n2
+    allocate(ty_aly(IB, ndeg, pad_n2, nth))
+    allocate(ty_gap(IB, max(ndeg, 128), nth), ty_dep(IB, max(ndeg, 128), nth))
+
+    ! Parallel first-touch for NUMA locality + clearing sNaNs in padded tail lanes
+    !$omp parallel private(tid, k, pk, i, j)
+    tid = omp_get_thread_num() + 1
+
+    if (tid <= nth) then
+       tx_pin(:, :, tid)    = zero
+       tx_pout(:, :, tid)   = zero
+       tx_alx(:, :, :, tid) = zero
+       tx_gap(:, :, tid)    = zero
+       tx_dep(:, :, tid)    = zero
+
+       ty_p(:, :, tid)      = zero
+       ty_p1t(:, :, tid)    = zero
+       ty_aly(:, :, :, tid) = zero
+       ty_gap(:, :, tid)    = zero
+       ty_dep(:, :, tid)    = zero
+    end if
+
+    !$omp do collapse(2) schedule(static)
+    do k = 1, nlevs
+       do i = 1, nx
+          do j = 1, ny
+             tr_in(j, i, k)  = zero
+             tr_mid(j, i, k) = zero
+             tr_out(j, i, k) = zero
+          end do
+       end do
+    end do
+    !$omp end do nowait
+
+    !$omp do collapse(2) schedule(static)
+    do pk = 1, 2 * nlevs
+       do i = 1, nfg
+          do j = 1, nfg
+             pol_in(j, i, pk)  = zero
+             pol_mid(j, i, pk) = zero
+             pol_out(j, i, pk) = zero
+          end do
+       end do
+    end do
+    !$omp end do nowait
+
+    !$omp do collapse(2) schedule(static)
+    do pk = 1, 2 * nlevs
+       do j = 0, nr
+          do i = 1, nlon + 1
+             pol_ll(i, j, pk) = zero
+          end do
+       end do
+    end do
+    !$omp end do
+    !$omp end parallel
+
+    ws_nlevs = nlevs
+    ws_nth   = nth
+    ws_nx    = nx
+    ws_ny    = ny
+    ws_nfg   = nfg
+    ws_nlon  = nlon
+    ws_nr    = nr
+    ws_ndeg  = ndeg
+    ws_ready = .true.
+  end subroutine ensure_workspace
+
+  !-----------------------------------------------------------------------------
+  ! Stride-1 SIMD X-direction recursive filter on transposed strip (m <= JB)
+  ! Preserves exact floating-point operation sequence of original rfhx0
+  !-----------------------------------------------------------------------------
+  pure subroutine rfhx0_strip(m, n1, nd, pin, pout, alx, be_c, gap, dep)
+    integer(i_kind), intent(in)    :: m, n1, nd
+    real(r_kind),    intent(in)    :: pin(JB, n1), alx(JB, nd, n1), be_c(nd)
+    real(r_kind),    intent(inout) :: pout(JB, n1), gap(JB, nd), dep(JB, nd)
+
+    integer(i_kind) :: ix, v, kr, ki
+    real(r_kind)    :: bekr, beki, gakr, gaki, dekr, deki
+
+    gap(1:m, 1:nd) = zero
+    dep(1:m, 1:nd) = zero
+
+    if (mod(nd, 2) == 1) then
+       do ix = 1, n1
+          !$omp simd
+          do v = 1, m
+             gap(v, 1)   = alx(v, 1, ix) * gap(v, 1) + be_c(1) * pin(v, ix)
+             pout(v, ix) = pout(v, ix) + gap(v, 1)
+          end do
+          do kr = 2, nd, 2
+             ki   = kr + 1
+             bekr = be_c(kr)
+             beki = be_c(ki)
+             !$omp simd private(gakr, gaki)
+             do v = 1, m
+                gakr = gap(v, kr)
+                gaki = gap(v, ki)
+                gap(v, kr)  = alx(v, kr, ix)*gakr - alx(v, ki, ix)*gaki + bekr*pin(v, ix)
+                gap(v, ki)  = alx(v, ki, ix)*gakr + alx(v, kr, ix)*gaki + beki*pin(v, ix)
+                pout(v, ix) = pout(v, ix) + gap(v, kr)
+             end do
+          end do
+       end do
+
+       bekr = be_c(max(1, nd-1))
+       beki = be_c(nd)
+       do ix = n1, 1, -1
+          !$omp simd
+          do v = 1, m
+             pout(v, ix) = pout(v, ix) + dep(v, 1)
+             dep(v, 1)   = alx(v, 1, ix) * (dep(v, 1) + be_c(1) * pin(v, ix))
+          end do
+          do kr = 2, nd, 2
+             ki = kr + 1
+             !$omp simd private(dekr, deki)
+             do v = 1, m
+                pout(v, ix) = pout(v, ix) + dep(v, kr)
+                dekr = dep(v, kr) + bekr * pin(v, ix)
+                deki = dep(v, ki) + beki * pin(v, ix)
+                dep(v, kr) = alx(v, kr, ix)*dekr - alx(v, ki, ix)*deki
+                dep(v, ki) = alx(v, ki, ix)*dekr + alx(v, kr, ix)*deki
+             end do
+          end do
+       end do
+    else
+       do kr = 1, nd, 2
+          ki   = kr + 1
+          bekr = be_c(kr)
+          beki = be_c(ki)
+          do ix = 1, n1
+             !$omp simd private(gakr, gaki)
+             do v = 1, m
+                gakr = gap(v, kr)
+                gaki = gap(v, ki)
+                gap(v, kr)  = alx(v, kr, ix)*gakr - alx(v, ki, ix)*gaki + bekr*pin(v, ix)
+                gap(v, ki)  = alx(v, ki, ix)*gakr + alx(v, kr, ix)*gaki + beki*pin(v, ix)
+                pout(v, ix) = pout(v, ix) + gap(v, kr)
+             end do
+          end do
+          do ix = n1, 1, -1
+             !$omp simd private(dekr, deki)
+             do v = 1, m
+                pout(v, ix) = pout(v, ix) + dep(v, kr)
+                dekr = dep(v, kr) + bekr * pin(v, ix)
+                deki = dep(v, ki) + beki * pin(v, ix)
+                dep(v, kr) = alx(v, kr, ix)*dekr - alx(v, ki, ix)*deki
+                dep(v, ki) = alx(v, ki, ix)*dekr + alx(v, kr, ix)*deki
+             end do
+          end do
+       end do
+    end if
+  end subroutine rfhx0_strip
+
+  !-----------------------------------------------------------------------------
+  ! Stride-1 SIMD Y-direction recursive filter on L2-resident row strip (m <= IB)
+  !-----------------------------------------------------------------------------
+  pure subroutine rfhy_strip(m, n2, nd, pin, pout, aly, be_c, gap, dep)
+    integer(i_kind), intent(in)    :: m, n2, nd
+    real(r_kind),    intent(in)    :: pin(IB, n2), aly(IB, nd, n2), be_c(nd)
+    real(r_kind),    intent(out)   :: pout(IB, n2)
+    real(r_kind),    intent(inout) :: gap(IB, nd), dep(IB, nd)
+
+    integer(i_kind) :: iy, v, kr, ki
+    real(r_kind)    :: bekr, beki, gakr, gaki, dekr, deki
+
+    gap(1:m, 1:nd) = zero
+    dep(1:m, 1:nd) = zero
+
+    if (mod(nd, 2) == 1) then
+       do iy = 1, n2
+          !$omp simd
+          do v = 1, m
+             gap(v, 1)   = aly(v, 1, iy) * gap(v, 1) + be_c(1) * pin(v, iy)
+             pout(v, iy) = gap(v, 1)
+          end do
+          do kr = 2, nd, 2
+             ki   = kr + 1
+             bekr = be_c(kr)
+             beki = be_c(ki)
+             !$omp simd private(gakr, gaki)
+             do v = 1, m
+                gakr = gap(v, kr)
+                gaki = gap(v, ki)
+                gap(v, kr)  = aly(v, kr, iy)*gakr - aly(v, ki, iy)*gaki + bekr*pin(v, iy)
+                gap(v, ki)  = aly(v, ki, iy)*gakr + aly(v, kr, iy)*gaki + beki*pin(v, iy)
+                pout(v, iy) = pout(v, iy) + gap(v, kr)
+             end do
+          end do
+       end do
+
+       do iy = n2, 1, -1
+          !$omp simd
+          do v = 1, m
+             pout(v, iy) = pout(v, iy) + dep(v, 1)
+             dep(v, 1)   = aly(v, 1, iy) * (dep(v, 1) + be_c(1) * pin(v, iy))
+          end do
+          do kr = 2, nd, 2
+             ki   = kr + 1
+             bekr = be_c(kr)
+             beki = be_c(ki)
+             !$omp simd private(dekr, deki)
+             do v = 1, m
+                pout(v, iy) = pout(v, iy) + dep(v, kr)
+                dekr = dep(v, kr) + bekr * pin(v, iy)
+                deki = dep(v, ki) + beki * pin(v, iy)
+                dep(v, kr) = aly(v, kr, iy)*dekr - aly(v, ki, iy)*deki
+                dep(v, ki) = aly(v, ki, iy)*dekr + aly(v, kr, iy)*deki
+             end do
+          end do
+       end do
+    else
+       do iy = 1, n2
+          pout(1:m, iy) = zero
+          do kr = 1, nd, 2
+             ki   = kr + 1
+             bekr = be_c(kr)
+             beki = be_c(ki)
+             !$omp simd private(gakr, gaki)
+             do v = 1, m
+                gakr = gap(v, kr)
+                gaki = gap(v, ki)
+                gap(v, kr)  = aly(v, kr, iy)*gakr - aly(v, ki, iy)*gaki + bekr*pin(v, iy)
+                gap(v, ki)  = aly(v, ki, iy)*gakr + aly(v, kr, iy)*gaki + beki*pin(v, iy)
+                pout(v, iy) = pout(v, iy) + gap(v, kr)
+             end do
+          end do
+       end do
+
+       do iy = n2, 1, -1
+          do kr = 1, nd, 2
+             ki   = kr + 1
+             bekr = be_c(kr)
+             beki = be_c(ki)
+             !$omp simd private(dekr, deki)
+             do v = 1, m
+                pout(v, iy) = pout(v, iy) + dep(v, kr)
+                dekr = dep(v, kr) + bekr * pin(v, iy)
+                deki = dep(v, ki) + beki * pin(v, iy)
+                dep(v, kr) = aly(v, kr, iy)*dekr - aly(v, ki, iy)*deki
+                dep(v, ki) = aly(v, ki, iy)*dekr + aly(v, kr, iy)*deki
+             end do
+          end do
+       end do
+    end if
+  end subroutine rfhy_strip
+
+  !-----------------------------------------------------------------------------
+  ! Optimized global smoothrf execution (norsp > 0)
+  !-----------------------------------------------------------------------------
+  subroutine smoothrf_global_opt(work, nlevs)
+    integer(i_kind), intent(in)    :: nlevs
+    real(r_kind),    intent(inout) :: work(nlat, nlon, nlevs)
+
+    real(r_kind)    :: totwgt(nhscrf)
+    integer(i_kind) :: nth, tid, k, pk, i, j, jblk, iblk, m, n, ix, iy, v, im, idx
+    integer(i_kind) :: src_lon, lat, lat_src
+    real(r_kind)    :: w_x, w_y, tr_v
+
+    if (nlevs <= 0) return
+
+    nth = max(1, omp_get_max_threads())
+    call ensure_workspace(nlevs, nth)
+
+    do j = 1, nhscrf
+       totwgt(j) = hswgt(j) * hzscl(j) * hzscl(j)
+    end do
+
+    !$omp parallel private(tid, k, pk, i, j, jblk, iblk, m, n, ix, iy, v, im, idx, &
+    !$omp                  src_lon, lat, lat_src, w_x, w_y, tr_v)
+    tid = omp_get_thread_num() + 1
+
+    ! 1. Fused Tropical Extraction & Blending (grid2tr)
+    !$omp do collapse(2) schedule(static)
+    do k = 1, nlevs
+       do i = 1, nx
+          if (i <= ndx) then
+             src_lon = i - ndx + nlon
+          else if (i <= nx - ndx) then
+             src_lon = i - ndx
+          else
+             src_lon = i - (nx - ndx)
+          end if
+
+          if (i <= ndx2) then
+             w_x = bl(ndx2 + 1 - i)
+             do j = 1, nmix
+                tr_in(j, i, k) = (work(j + ndy, src_lon, k) * w_x) * bl2(nmix + 1 - j)
+             end do
+             do j = nmix + 1, nymx
+                tr_in(j, i, k) = work(j + ndy, src_lon, k) * w_x
+             end do
+             do j = nymx + 1, ny
+                tr_in(j, i, k) = (work(j + ndy, src_lon, k) * w_x) * bl2(j - nymx)
+             end do
+          else if (i > nx - ndx2) then
+             w_x = bl(i - (nx - ndx2))
+             do j = 1, nmix
+                tr_in(j, i, k) = (work(j + ndy, src_lon, k) * w_x) * bl2(nmix + 1 - j)
+             end do
+             do j = nmix + 1, nymx
+                tr_in(j, i, k) = work(j + ndy, src_lon, k) * w_x
+             end do
+             do j = nymx + 1, ny
+                tr_in(j, i, k) = (work(j + ndy, src_lon, k) * w_x) * bl2(j - nymx)
+             end do
+          else
+             do j = 1, nmix
+                tr_in(j, i, k) = work(j + ndy, src_lon, k) * bl2(nmix + 1 - j)
+             end do
+             do j = nmix + 1, nymx
+                tr_in(j, i, k) = work(j + ndy, src_lon, k)
+             end do
+             do j = nymx + 1, ny
+                tr_in(j, i, k) = work(j + ndy, src_lon, k) * bl2(j - nymx)
+             end do
+          end if
+       end do
+    end do
+    !$omp end do nowait
+
+    ! 2. Fused Polar Extraction & Blending (grid2nh & grid2sh)
+    !$omp do collapse(2) schedule(static)
+    do pk = 1, 2 * nlevs
+       do j = mr, nr
+          if (pk <= nlevs) then
+             k = pk
+             lat_src = nlat - j
+          else
+             k = pk - nlevs
+             lat_src = j + 1
+          end if
+
+          if (j >= ndy) then
+             w_y = bl2(j - ndy + 1)
+             do i = 1, nlon
+                pol_ll(i, j, pk) = work(lat_src, i, k) * w_y
+             end do
+          else
+             do i = 1, nlon
+                pol_ll(i, j, pk) = work(lat_src, i, k)
+             end do
+          end if
+          pol_ll(nlon + 1, j, pk) = zero
+       end do
+    end do
+    !$omp end do
+
+    !$omp do schedule(static)
+    do pk = 1, 2 * nlevs
+       call polcasa_opt(pol_in(1, 1, pk), pol_ll(1, 0, pk))
+    end do
+    !$omp end do
+
+    ! 3. Strip-Mined SIMD Recursive Filters Across All Scales (n = 1..nhscrf)
+    do n = 1, nhscrf
+
+       ! 3a. Tropical Pass X1 (tr_in -> tr_mid)
+       !$omp do collapse(2) schedule(static)
+       do k = 1, nlevs
+          do jblk = 1, nx, JB
+             m = min(JB, nx - jblk + 1)
+             do ix = 1, ny
+                do v = 1, m
+                   tx_pin(v, ix, tid)  = tr_in(ix, jblk + v - 1, k)
+                   tx_pout(v, ix, tid) = zero
+                   idx = ii(ix, jblk + v - 1, n, k)
+                   do im = 1, ndeg
+                      tx_alx(v, im, ix, tid) = table(idx, im)
+                   end do
+                end do
+             end do
+             call rfhx0_strip(m, ny, ndeg, tx_pin(1,1,tid), tx_pout(1,1,tid), &
+                              tx_alx(1,1,1,tid), be, tx_gap(1,1,tid), tx_dep(1,1,tid))
+             do v = 1, m
+                do ix = 1, ny
+                   tr_mid(ix, jblk + v - 1, k) = tx_pout(v, ix, tid)
+                end do
+             end do
+          end do
+       end do
+       !$omp end do nowait
+
+       ! 3b. Polar Pass X1 (pol_in -> pol_mid)
+       !$omp do collapse(2) schedule(static)
+       do pk = 1, 2 * nlevs
+          do jblk = 1, nfg, JB
+             m = min(JB, nfg - jblk + 1)
+             if (pk <= nlevs) then
+                k = pk
+                do ix = 1, nfg
+                   do v = 1, m
+                      tx_pin(v, ix, tid)  = pol_in(ix, jblk + v - 1, pk)
+                      tx_pout(v, ix, tid) = zero
+                      idx = ii1(ix, jblk + v - 1, n, k)
+                      do im = 1, ndeg
+                         tx_alx(v, im, ix, tid) = table(idx, im)
+                      end do
+                   end do
+                end do
+             else
+                k = pk - nlevs
+                do ix = 1, nfg
+                   do v = 1, m
+                      tx_pin(v, ix, tid)  = pol_in(ix, jblk + v - 1, pk)
+                      tx_pout(v, ix, tid) = zero
+                      idx = ii2(ix, jblk + v - 1, n, k)
+                      do im = 1, ndeg
+                         tx_alx(v, im, ix, tid) = table(idx, im)
+                      end do
+                   end do
+                end do
+             end if
+             call rfhx0_strip(m, nfg, ndeg, tx_pin(1,1,tid), tx_pout(1,1,tid), &
+                              tx_alx(1,1,1,tid), be, tx_gap(1,1,tid), tx_dep(1,1,tid))
+             do v = 1, m
+                do ix = 1, nfg
+                   pol_mid(ix, jblk + v - 1, pk) = tx_pout(v, ix, tid)
+                end do
+             end do
+          end do
+       end do
+       !$omp end do
+
+       ! 3c. Tropical Fused Pass Y (rfhyt + scale + rfhy in L2 cache)
+       !$omp do collapse(2) schedule(static)
+       do k = 1, nlevs
+          do iblk = 1, ny, IB
+             m = min(IB, ny - iblk + 1)
+             do iy = 1, nx
+                do v = 1, m
+                   ty_p(v, iy, tid) = tr_mid(iblk + v - 1, iy, k)
+                   idx = jj(iblk + v - 1, iy, n, k)
+                   do im = 1, ndeg
+                      ty_aly(v, im, iy, tid) = table(idx, im)
+                   end do
+                end do
+             end do
+             call rfhy_strip(m, nx, ndeg, ty_p(1,1,tid), ty_p1t(1,1,tid), &
+                             ty_aly(1,1,1,tid), be, ty_gap(1,1,tid), ty_dep(1,1,tid))
+             do iy = 1, nx
+                !$omp simd
+                do v = 1, m
+                   ty_p1t(v, iy, tid) = (ty_p1t(v, iy, tid) * &
+                        slw((iblk + v - 1) + (iy - 1)*ny, k)) * totwgt(n)
+                end do
+             end do
+             call rfhy_strip(m, nx, ndeg, ty_p1t(1,1,tid), ty_p(1,1,tid), &
+                             ty_aly(1,1,1,tid), be, ty_gap(1,1,tid), ty_dep(1,1,tid))
+             do iy = 1, nx
+                do v = 1, m
+                   tr_mid(iblk + v - 1, iy, k) = ty_p(v, iy, tid)
+                end do
+             end do
+          end do
+       end do
+       !$omp end do nowait
+
+       ! 3d. Polar Fused Pass Y (rfhyt + scale + rfhy in L2 cache)
+       !$omp do collapse(2) schedule(static)
+       do pk = 1, 2 * nlevs
+          do iblk = 1, nfg, IB
+             m = min(IB, nfg - iblk + 1)
+             do iy = 1, nfg
+                do v = 1, m
+                   ty_p(v, iy, tid) = pol_mid(iblk + v - 1, iy, pk)
+                end do
+             end do
+             if (pk <= nlevs) then
+                k = pk
+                do iy = 1, nfg
+                   do v = 1, m
+                      idx = jj1(iblk + v - 1, iy, n, k)
+                      do im = 1, ndeg
+                         ty_aly(v, im, iy, tid) = table(idx, im)
+                      end do
+                   end do
+                end do
+                call rfhy_strip(m, nfg, ndeg, ty_p(1,1,tid), ty_p1t(1,1,tid), &
+                                ty_aly(1,1,1,tid), be, ty_gap(1,1,tid), ty_dep(1,1,tid))
+                do iy = 1, nfg
+                   !$omp simd
+                   do v = 1, m
+                      ty_p1t(v, iy, tid) = (ty_p1t(v, iy, tid) * &
+                           slw1((iblk + v - 1) + (iy - 1)*nfg, k)) * totwgt(n)
+                   end do
+                end do
+             else
+                k = pk - nlevs
+                do iy = 1, nfg
+                   do v = 1, m
+                      idx = jj2(iblk + v - 1, iy, n, k)
+                      do im = 1, ndeg
+                         ty_aly(v, im, iy, tid) = table(idx, im)
+                      end do
+                   end do
+                end do
+                call rfhy_strip(m, nfg, ndeg, ty_p(1,1,tid), ty_p1t(1,1,tid), &
+                                ty_aly(1,1,1,tid), be, ty_gap(1,1,tid), ty_dep(1,1,tid))
+                do iy = 1, nfg
+                   !$omp simd
+                   do v = 1, m
+                      ty_p1t(v, iy, tid) = (ty_p1t(v, iy, tid) * &
+                           slw2((iblk + v - 1) + (iy - 1)*nfg, k)) * totwgt(n)
+                   end do
+                end do
+             end if
+             call rfhy_strip(m, nfg, ndeg, ty_p1t(1,1,tid), ty_p(1,1,tid), &
+                             ty_aly(1,1,1,tid), be, ty_gap(1,1,tid), ty_dep(1,1,tid))
+             do iy = 1, nfg
+                do v = 1, m
+                   pol_mid(iblk + v - 1, iy, pk) = ty_p(v, iy, tid)
+                end do
+             end do
+          end do
+       end do
+       !$omp end do
+
+       ! 3e. Tropical Pass X2 (tr_mid -> accumulate into tr_out)
+       !$omp do collapse(2) schedule(static)
+       do k = 1, nlevs
+          do jblk = 1, nx, JB
+             m = min(JB, nx - jblk + 1)
+             if (n == 1) then
+                do ix = 1, ny
+                   do v = 1, m
+                      tx_pin(v, ix, tid)  = tr_mid(ix, jblk + v - 1, k)
+                      tx_pout(v, ix, tid) = zero
+                      idx = ii(ix, jblk + v - 1, n, k)
+                      do im = 1, ndeg
+                         tx_alx(v, im, ix, tid) = table(idx, im)
+                      end do
+                   end do
+                end do
+             else
+                do ix = 1, ny
+                   do v = 1, m
+                      tx_pin(v, ix, tid)  = tr_mid(ix, jblk + v - 1, k)
+                      tx_pout(v, ix, tid) = tr_out(ix, jblk + v - 1, k)
+                      idx = ii(ix, jblk + v - 1, n, k)
+                      do im = 1, ndeg
+                         tx_alx(v, im, ix, tid) = table(idx, im)
+                      end do
+                   end do
+                end do
+             end if
+             call rfhx0_strip(m, ny, ndeg, tx_pin(1,1,tid), tx_pout(1,1,tid), &
+                              tx_alx(1,1,1,tid), be, tx_gap(1,1,tid), tx_dep(1,1,tid))
+             do v = 1, m
+                do ix = 1, ny
+                   tr_out(ix, jblk + v - 1, k) = tx_pout(v, ix, tid)
+                end do
+             end do
+          end do
+       end do
+       !$omp end do nowait
+
+       ! 3f. Polar Pass X2 (pol_mid -> accumulate into pol_out)
+       !$omp do collapse(2) schedule(static)
+       do pk = 1, 2 * nlevs
+          do jblk = 1, nfg, JB
+             m = min(JB, nfg - jblk + 1)
+             if (pk <= nlevs) then
+                k = pk
+                if (n == 1) then
+                   do ix = 1, nfg
+                      do v = 1, m
+                         tx_pin(v, ix, tid)  = pol_mid(ix, jblk + v - 1, pk)
+                         tx_pout(v, ix, tid) = zero
+                         idx = ii1(ix, jblk + v - 1, n, k)
+                         do im = 1, ndeg
+                            tx_alx(v, im, ix, tid) = table(idx, im)
+                         end do
+                      end do
+                   end do
+                else
+                   do ix = 1, nfg
+                      do v = 1, m
+                         tx_pin(v, ix, tid)  = pol_mid(ix, jblk + v - 1, pk)
+                         tx_pout(v, ix, tid) = pol_out(ix, jblk + v - 1, pk)
+                         idx = ii1(ix, jblk + v - 1, n, k)
+                         do im = 1, ndeg
+                            tx_alx(v, im, ix, tid) = table(idx, im)
+                         end do
+                      end do
+                   end do
+                end if
+             else
+                k = pk - nlevs
+                if (n == 1) then
+                   do ix = 1, nfg
+                      do v = 1, m
+                         tx_pin(v, ix, tid)  = pol_mid(ix, jblk + v - 1, pk)
+                         tx_pout(v, ix, tid) = zero
+                         idx = ii2(ix, jblk + v - 1, n, k)
+                         do im = 1, ndeg
+                            tx_alx(v, im, ix, tid) = table(idx, im)
+                         end do
+                      end do
+                   end do
+                else
+                   do ix = 1, nfg
+                      do v = 1, m
+                         tx_pin(v, ix, tid)  = pol_mid(ix, jblk + v - 1, pk)
+                         tx_pout(v, ix, tid) = pol_out(ix, jblk + v - 1, pk)
+                         idx = ii2(ix, jblk + v - 1, n, k)
+                         do im = 1, ndeg
+                            tx_alx(v, im, ix, tid) = table(idx, im)
+                         end do
+                      end do
+                   end do
+                end if
+             end if
+             call rfhx0_strip(m, nfg, ndeg, tx_pin(1,1,tid), tx_pout(1,1,tid), &
+                              tx_alx(1,1,1,tid), be, tx_gap(1,1,tid), tx_dep(1,1,tid))
+             do v = 1, m
+                do ix = 1, nfg
+                   pol_out(ix, jblk + v - 1, pk) = tx_pout(v, ix, tid)
+                end do
+             end do
+          end do
+       end do
+       !$omp end do
+
+    end do ! n = 1, nhscrf
+
+    ! 4. Adjoint Blending & Polar Spline Gather
+    !$omp do collapse(2) schedule(static)
+    do k = 1, nlevs
+       do i = 1, nx
+          if (i <= ndx2) then
+             w_x = bl(ndx2 + 1 - i)
+             do j = 1, nmix
+                tr_out(j, i, k) = (tr_out(j, i, k) * w_x) * bl2(nmix + 1 - j)
+             end do
+             do j = nmix + 1, nymx
+                tr_out(j, i, k) = tr_out(j, i, k) * w_x
+             end do
+             do j = nymx + 1, ny
+                tr_out(j, i, k) = (tr_out(j, i, k) * w_x) * bl2(j - nymx)
+             end do
+          else if (i > nx - ndx2) then
+             w_x = bl(i - (nx - ndx2))
+             do j = 1, nmix
+                tr_out(j, i, k) = (tr_out(j, i, k) * w_x) * bl2(nmix + 1 - j)
+             end do
+             do j = nmix + 1, nymx
+                tr_out(j, i, k) = tr_out(j, i, k) * w_x
+             end do
+             do j = nymx + 1, ny
+                tr_out(j, i, k) = (tr_out(j, i, k) * w_x) * bl2(j - nymx)
+             end do
+          else
+             do j = 1, nmix
+                tr_out(j, i, k) = tr_out(j, i, k) * bl2(nmix + 1 - j)
+             end do
+             do j = nymx + 1, ny
+                tr_out(j, i, k) = tr_out(j, i, k) * bl2(j - nymx)
+             end do
+          end if
+       end do
+    end do
+    !$omp end do nowait
+
+    !$omp do collapse(2) schedule(static)
+    do pk = 1, 2 * nlevs
+       do i = 0, nr
+          w_y = one
+          if (i >= ndy) w_y = bl2(i - ndy + 1)
+          call polcas_opt(pol_out(1, 1, pk), pol_ll(1, 0, pk), i, ndy, w_y)
+       end do
+    end do
+    !$omp end do
+
+    ! 5. Fused Parallel Global Writeback directly into work (zero workout array)
+    !$omp do collapse(2) schedule(static)
+    do k = 1, nlevs
+       do i = 1, nlon
+          ! Band 1: Pure South Pole (1 .. ndy)
+          do lat = 1, ndy
+             work(lat, i, k) = pol_ll(i, lat - 1, nlevs + k)
+          end do
+
+          ! Band 2..4: Tropical & Polar overlap / interior
+          if (i <= ndx) then
+             do lat = ndy + 1, nr + 1
+                j = lat - ndy
+                tr_v = tr_out(j, nx - ndx + i, k) + tr_out(j, i + ndx, k)
+                work(lat, i, k) = tr_v + pol_ll(i, lat - 1, nlevs + k)
+             end do
+             do lat = nr + 2, nlat - nr - 1
+                j = lat - ndy
+                work(lat, i, k) = tr_out(j, nx - ndx + i, k) + tr_out(j, i + ndx, k)
+             end do
+             do lat = nlat - nr, ndy + ny
+                j = lat - ndy
+                tr_v = tr_out(j, nx - ndx + i, k) + tr_out(j, i + ndx, k)
+                work(lat, i, k) = tr_v + pol_ll(i, nlat - lat, k)
+             end do
+          else if (i > nlon - ndx) then
+             do lat = ndy + 1, nr + 1
+                j = lat - ndy
+                tr_v = tr_out(j, i - nlon + ndx, k) + tr_out(j, i + ndx, k)
+                work(lat, i, k) = tr_v + pol_ll(i, lat - 1, nlevs + k)
+             end do
+             do lat = nr + 2, nlat - nr - 1
+                j = lat - ndy
+                work(lat, i, k) = tr_out(j, i - nlon + ndx, k) + tr_out(j, i + ndx, k)
+             end do
+             do lat = nlat - nr, ndy + ny
+                j = lat - ndy
+                tr_v = tr_out(j, i - nlon + ndx, k) + tr_out(j, i + ndx, k)
+                work(lat, i, k) = tr_v + pol_ll(i, nlat - lat, k)
+             end do
+          else
+             do lat = ndy + 1, nr + 1
+                j = lat - ndy
+                work(lat, i, k) = tr_out(j, i + ndx, k) + pol_ll(i, lat - 1, nlevs + k)
+             end do
+             do lat = nr + 2, nlat - nr - 1
+                j = lat - ndy
+                work(lat, i, k) = tr_out(j, i + ndx, k)
+             end do
+             do lat = nlat - nr, ndy + ny
+                j = lat - ndy
+                work(lat, i, k) = tr_out(j, i + ndx, k) + pol_ll(i, nlat - lat, k)
+             end do
+          end if
+
+          ! Band 5: Pure North Pole (ndy+ny+1 .. nlat)
+          do lat = ndy + ny + 1, nlat
+             work(lat, i, k) = pol_ll(i, nlat - lat, k)
+          end do
+       end do
+    end do
+    !$omp end do
+    !$omp end parallel
+
+  end subroutine smoothrf_global_opt
+
+end module smoothrf_opt_internal_mod
+
+subroutine destroy_smoothrf_opt_ws()
+  use smoothrf_opt_internal_mod, only: destroy_smoothrf_opt
+  implicit none
+  call destroy_smoothrf_opt()
+end subroutine destroy_smoothrf_opt_ws
+
 subroutine smoothrf(work,nlevs)
 !$$$  subprogram documentation block
 !                .      .    .                                       .
@@ -40,7 +858,8 @@ subroutine smoothrf(work,nlevs)
        nx,ny,nf,hzscl,hswgt,nfg,nhscrf
   use control_vectors, only:  nrf_var
   use m_mpimod, only:  nvar_id
-  use smooth_polcarf, only: smooth_polcas,smooth_polcasa
+  use smooth_polcarf, only: smooth_polcas,smooth_polcasa,norsp,use_smoothrf_opt
+  use smoothrf_opt_internal_mod, only: smoothrf_global_opt
   implicit none
 
 ! Declare passed variables
@@ -53,7 +872,7 @@ subroutine smoothrf(work,nlevs)
 
   real(r_kind),dimension(nhscrf):: totwgt
   real(r_kind),allocatable,dimension(:,:) :: pall
-  real(r_kind),dimension(nlat,nlon,3*nlevs) :: workout
+  real(r_kind),allocatable,dimension(:,:,:) :: workout
 
 
 ! Regional case
@@ -78,6 +897,13 @@ subroutine smoothrf(work,nlevs)
 
 ! Global case
   else
+
+     if (use_smoothrf_opt .and. norsp > 0) then
+        call smoothrf_global_opt(work, nlevs)
+        return
+     end if
+
+     allocate(workout(nlat,nlon,3*nlevs))
 
      do j=1,nhscrf
         totwgt(j)=hswgt(j)*hzscl(j)*hzscl(j)
@@ -142,6 +968,8 @@ subroutine smoothrf(work,nlevs)
          end do
        end do
      end do
+
+     deallocate(workout)
 
 ! End of global block
   end if

@@ -59,7 +59,7 @@
 
   use fgrid2agrid_mod, only: set_fgrid2agrid
 
-  use smooth_polcarf, only: norsp,init_smooth_polcas
+  use smooth_polcarf, only: norsp,init_smooth_polcas,use_smoothrf_opt,destroy_smoothrf_workspace
 
   use gsi_metguess_mod, only: gsi_metguess_init,gsi_metguess_final
   use gsi_metguess_mod, only: gsi_metguess_destroy_grids
@@ -427,10 +427,11 @@
 !     adjustozvar - adjusts ozone variances in the stratosphere based on guess field
 !     cwcoveqqcov  - sets cw Bcov to be the same as B-cov(q) (presently glb default)
 !     adjustozhscl - when > 0, scales ozone horizontal scales by this number
+!     use_smoothrf_opt - when .true., use cache-blocked SIMD/OpenMP global smoothrf path (default .false.)
 
   namelist/bkgerr/vs,nhscrf,hzscl,hswgt,norh,ndeg,noq,bw,norsp,fstat,pert_berr,pert_berr_fct, &
 	bkgv_flowdep,bkgv_rewgtfct,bkgv_write,fpsproj,adjustozvar,fut2ps,cwcoveqqcov,adjustozhscl,&
-        simcv,bkgv_write_cv,bkgv_write_sv,usenewgfsberror
+        simcv,bkgv_write_cv,bkgv_write_sv,usenewgfsberror,use_smoothrf_opt
 
 ! STRONGOPTS (strong dynamic constraint)
 !     reg_tlnmc_type -  =1 for 1st version of regional strong constraint
@@ -833,6 +834,7 @@
   integer :: ier
 ! Deallocate arrays
 
+  call destroy_smoothrf_workspace
   call destroy_vtrans
   call destroy_ges_tendencies
   call destroy_ges_derivatives

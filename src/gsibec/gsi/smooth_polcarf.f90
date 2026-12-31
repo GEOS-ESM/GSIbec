@@ -93,8 +93,12 @@ module smooth_polcarf
   public :: smooth_caspol
   public :: smooth_polcasv
   public :: bspline
+  public :: polcas_opt
+  public :: polcasa_opt
+  public :: destroy_smoothrf_workspace
 ! set passed variables to public
   public :: norsp
+  public :: use_smoothrf_opt
 
   integer(i_kind) norsp
 
@@ -102,8 +106,10 @@ module smooth_polcarf
   real(r_kind),allocatable,dimension(:,:,:):: xwtxys,ywtxys
   integer(i_kind),allocatable,dimension(:,:,:):: ixwtxys,iywtxys
   integer(i_kind),allocatable,dimension(:,:):: nxwtxys,nywtxys
+  integer(i_kind),allocatable,dimension(:,:,:):: ixwtxys1,iywtxys1
 
   logical, save :: smooth_polcas_set_ = .false.
+  logical, save :: use_smoothrf_opt = .false.
 
 contains
 
@@ -130,6 +136,7 @@ contains
     implicit none
 
     norsp=0
+    use_smoothrf_opt=.false.
 
   end subroutine init_smooth_polcas
 
@@ -161,6 +168,8 @@ contains
     if(allocated(iywtxys)) deallocate(iywtxys)
     if(allocated(nxwtxys)) deallocate(nxwtxys)
     if(allocated(nywtxys)) deallocate(nywtxys)
+    if(allocated(ixwtxys1)) deallocate(ixwtxys1)
+    if(allocated(iywtxys1)) deallocate(iywtxys1)
 
     smooth_polcas_set_ = .false.
 
@@ -230,6 +239,10 @@ contains
   allocate(xwtxys(0:norsp,nlon,0:nr),ywtxys(0:norsp,nlon,0:nr))
   allocate(ixwtxys(0:norsp,nlon,0:nr),iywtxys(0:norsp,nlon,0:nr))
   allocate(nxwtxys(nlon,0:nr),nywtxys(nlon,0:nr))
+  allocate(ixwtxys1(0:norsp,nlon,0:nr),iywtxys1(0:norsp,nlon,0:nr))
+  xwtxys=zero ; ywtxys=zero
+  ixwtxys=0   ; iywtxys=0
+  ixwtxys1=1  ; iywtxys1=1
   do j=1,nlon
      clon(j)=cos((j-1)*dlon)
      slon(j)=sin((j-1)*dlon)
@@ -297,10 +310,12 @@ contains
         nywtxys(j,i)=nor2
         do jj=0,nor2
            iywtxys(jj,j,i)=iwgt2(jj)
+           iywtxys1(jj,j,i)=iwgt2(jj)+nf+1
            ywtxys(jj,j,i)=wgt2(jj)
         end do
         do ii=0,nor1
            ixwtxys(ii,j,i)=iwgt1(ii)
+           ixwtxys1(ii,j,i)=iwgt1(ii)+nf+1
            xwtxys(ii,j,i)=wgt1(ii)
         end do
      end do
@@ -585,5 +600,113 @@ subroutine bspline(tin,k,wout)
   end do
 
 end subroutine bspline
+
+subroutine destroy_smoothrf_workspace
+  implicit none
+  call destroy_smoothrf_opt_ws()
+end subroutine destroy_smoothrf_workspace
+
+  subroutine polcasa_opt(fxy,hlatlon)
+!$$$  subprogram documentation block
+!                .      .    .                                       .
+! subprogram:    polcasa_opt  optimized adjoint of smooth_polcas
+!   abstract: 1-based polar spline adjoint (lat-lon -> stereo) with
+!             unrolled 5x5 fast path for interior points (norsp == 4),
+!             preserving exact floating-point operation order.
+!$$$
+    use constants, only: zero
+    use berror, only: nfg,nr
+    use gridmod, only: nlon
+    implicit none
+
+    real(r_kind),dimension(nfg,nfg)    ,intent(  out) :: fxy
+    real(r_kind),dimension(nlon+1,0:nr),intent(in   ) :: hlatlon
+
+    integer(i_kind) :: i,j,jj,ii_idx,i0,j0,jjj
+    real(r_kind)    :: val,ywgt,xywgt
+
+    if (.not. smooth_polcas_set_) call setup_smooth_polcas
+
+    fxy = zero
+    do i = 0, nr
+       do j = 1, nlon
+          val = hlatlon(j, i)
+          if (nxwtxys(j, i) == 4 .and. nywtxys(j, i) == 4) then
+             i0 = ixwtxys1(0, j, i)
+             j0 = iywtxys1(0, j, i)
+             do jj = 0, 4
+                ywgt = ywtxys(jj, j, i)
+                do ii_idx = 0, 4
+                   xywgt = ywgt * xwtxys(ii_idx, j, i)
+                   fxy(i0 + ii_idx, j0 + jj) = fxy(i0 + ii_idx, j0 + jj) + val * xywgt
+                end do
+             end do
+          else
+             do jj = 0, nywtxys(j, i)
+                ywgt = ywtxys(jj, j, i)
+                jjj  = iywtxys1(jj, j, i)
+                do ii_idx = 0, nxwtxys(j, i)
+                   xywgt = ywgt * xwtxys(ii_idx, j, i)
+                   fxy(ixwtxys1(ii_idx, j, i), jjj) = fxy(ixwtxys1(ii_idx, j, i), jjj) + val * xywgt
+                end do
+             end do
+          end if
+       end do
+    end do
+  end subroutine polcasa_opt
+
+  subroutine polcas_opt(fxy,hlatlon,i,ndy,bl2_row)
+!$$$  subprogram documentation block
+!                .      .    .                                       .
+! subprogram:    polcas_opt  optimized row-wise smooth_polcas + blending
+!   abstract: 1-based polar spline gather (stereo -> lat-lon) for a single
+!             latitude ring i (0 <= i <= nr), fused with bl2 weighting so
+!             OpenMP threads can parallelize collapse(2) over (pk, i).
+!$$$
+    use constants, only: zero
+    use berror, only: nfg,nr
+    use gridmod, only: nlon
+    implicit none
+
+    real(r_kind),dimension(nfg,nfg)    ,intent(in   ) :: fxy
+    real(r_kind),dimension(nlon+1,0:nr),intent(inout) :: hlatlon
+    integer(i_kind)                    ,intent(in   ) :: i,ndy
+    real(r_kind)                       ,intent(in   ) :: bl2_row
+
+    integer(i_kind) :: j,jj_s,ii_s,i0,j0,jjj
+    real(r_kind)    :: s_acc,ywgt,xywgt
+
+    if (.not. smooth_polcas_set_) call setup_smooth_polcas
+
+    hlatlon(nlon+1, i) = zero
+    do j = 1, nlon
+       s_acc = zero
+       if (nxwtxys(j, i) == 4 .and. nywtxys(j, i) == 4) then
+          i0 = ixwtxys1(0, j, i)
+          j0 = iywtxys1(0, j, i)
+          do jj_s = 0, 4
+             ywgt = ywtxys(jj_s, j, i)
+             do ii_s = 0, 4
+                xywgt = ywgt * xwtxys(ii_s, j, i)
+                s_acc = s_acc + xywgt * fxy(i0 + ii_s, j0 + jj_s)
+             end do
+          end do
+       else
+          do jj_s = 0, nywtxys(j, i)
+             ywgt = ywtxys(jj_s, j, i)
+             jjj  = iywtxys1(jj_s, j, i)
+             do ii_s = 0, nxwtxys(j, i)
+                xywgt = ywgt * xwtxys(ii_s, j, i)
+                s_acc = s_acc + xywgt * fxy(ixwtxys1(ii_s, j, i), jjj)
+             end do
+          end do
+       end if
+       if (i >= ndy) then
+          hlatlon(j, i) = s_acc * bl2_row
+       else
+          hlatlon(j, i) = s_acc
+       end if
+    end do
+  end subroutine polcas_opt
 
 end module smooth_polcarf
