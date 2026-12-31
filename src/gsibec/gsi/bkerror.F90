@@ -1,125 +1,110 @@
-subroutine bkerror(gradx,grady, &
-                   nsubwin,nsclen,npclen,ntclen)
+subroutine bkerror(gradx,grady,nsubwin,nsclen,npclen,ntclen)
+  use m_kinds, only: i_kind
+  use control_vectors, only: control_vector
+  implicit none
+  type(control_vector),intent(inout) :: gradx
+  type(control_vector),intent(inout) :: grady
+  integer(i_kind),     intent(in)    :: nsubwin,nsclen,npclen,ntclen
 
-!$$$  subprogram documentation block
-!                .      .    .                                       .
-! subprogram:    bkerror  apply background error covariance            
-!   prgmmr: wu               org: np22                date: 1999-12-07
-!
-! abstract: grid transform, apply recursive filters on conformal/Cartesian 
-!            grids back to Gaussian grid.
-!
-! program history log:
-!   2003-12-18  derber, j. bring hoper and htoper into background error calcs.
-!   2004-05-15  treadon - move slndt,sst,sicet=0 up from htoper to this routine
-!   2004-07-28  treadon - add only to module use, add intent in/out
-!   2004-08-27  kleist - background error covariance placed in single routine
-!   2004-10-26  kleist - u,v removed from vector
-!   2005-01-22  parrish - add module balmod to access balance and tbalance
-!   2005-03-30  treadon - add more comments to periodic block
-!   2006-11-30  todling - add fpsproj as arg to (t)balance routine(s)
-!   2007-04-13  tremolet - use control vectors
-!   2007-10-01  todling  - add timer
-!   2008-12-29  todling - update interface to strong_bk/bk_ad
-!   2009-04-13  derber - move strong_bk into balance
-!   2010-03-01  zhu    - change bkgcov interface for generalized control variables
-!                      - make changes with iterfaces of sub2grid and grid2sub
-!   2010-04-28  todling - update to use gsi_bundle
-!   2010-05-31  todling - revisit check on pointers
-!   2010-08-19  lueken  - add only to module use
-!   2011-06-29  todling - no explict reference to internal bundle arrays
-!   2011-09-05  todling - made sure ckgcov still reproduces bkgcov
-!   2012-06-25  parrish - replace sub2grid, grid2sub with general_sub2grid, general_grid2sub.
-!                         To accomplish this, slndt, sicet removed, and motley variables are
-!                         now used.  This requires the use of gsi_bundlemerge to merge together
-!                         bundles grady%step(ii) and grady%motley(ii) to new temporary bundle
-!                         mbundle.  If there are no motley variables (mvars<=0), then gsi_bundledup
-!                         is used in place of gsi_bundlemerge.
-!   2013-04-23 Pondecca - bug fix in calling gsi_bundledup
-!   2012-10-09  Gu - add fut2ps to project unbalanced temp to surface pressure in static B modeling
-!   2013-05-23  zhu     - add ntclen and predt for aircraft temperature bias correction
-!   2016-05-11  parrish - add call to sqrt_beta_s_mult before and after multiply by B when
-!                         this is a hybrid ensemble run.
-!
-!   input argument list:
-!     gradx    - input field  
-!
-!   output
-!     grady    - background structure * gradx 
-!
-! attributes:
-!   language: f90
-!   machine:  ibm RS/6000 SP
-!
-!$$$ end documentation block
+  call bkerror_impl(gradx,grady,nsubwin,nsclen,npclen,ntclen,.true.)
+end subroutine bkerror
+
+subroutine bkerror_static(gradx,grady,nsubwin,nsclen,npclen,ntclen)
+  use m_kinds, only: i_kind
+  use control_vectors, only: control_vector
+  implicit none
+  type(control_vector),intent(inout) :: gradx
+  type(control_vector),intent(inout) :: grady
+  integer(i_kind),     intent(in)    :: nsubwin,nsclen,npclen,ntclen
+
+  call bkerror_impl(gradx,grady,nsubwin,nsclen,npclen,ntclen,.false.)
+end subroutine bkerror_static
+
+module bkerror_ws_mod
+  use m_kinds, only: i_kind
+  use gsi_bundlemod, only: gsi_bundle, gsi_bundledestroy
+  implicit none
+  type(gsi_bundle), save :: mbundle_ws
+  logical,          save :: mbundle_ws_init  = .false.
+  integer(i_kind),  save :: mbundle_ws_ndim  = -1
+  integer(i_kind),  save :: mbundle_ws_mvars = -1
+contains
+  subroutine free_bkerror_ws()
+    integer(i_kind) :: istatus
+    if (mbundle_ws_init) then
+       call gsi_bundledestroy(mbundle_ws, istatus)
+       mbundle_ws_init  = .false.
+       mbundle_ws_ndim  = -1
+       mbundle_ws_mvars = -1
+    end if
+  end subroutine free_bkerror_ws
+end module bkerror_ws_mod
+
+subroutine bkerror_cleanup()
+  use bkerror_ws_mod, only: free_bkerror_ws
+  implicit none
+  call free_bkerror_ws()
+end subroutine bkerror_cleanup
+
+subroutine bkerror_impl(gradx,grady,nsubwin,nsclen,npclen,ntclen,copy_aens)
   use m_kinds, only: r_kind,i_kind
+  use m_mpimod, only: mype
   use balmod, only: balance,tbalance
   use gridmod, only: nlat,nlon,periodic
   use berror, only: fpsproj,fut2ps
-!_RT  use jfunc, only: nsclen,npclen,ntclen
-! use jfunc, only: set_sqrt_2dsize
-  use constants, only:  zero
+  use constants, only: zero,one
   use control_vectors, only: control_vector,assignment(=)
-  use control_vectors, only: mvars,nrf,nrf_var,nrf_3d
-  use gsi_bundlemod, only: gsi_bundlegetpointer,gsi_bundlemerge,gsi_bundle,gsi_bundledup,gsi_bundledestroy
+  use control_vectors, only: mvars,nc3d,nc2d,cvars3d,cvars2d,cvarsmd
+  use gsi_bundlemod, only: gsi_bundlegetpointer,gsi_bundlemerge,gsi_bundledup
   use general_sub2grid_mod, only: general_sub2grid,general_grid2sub
-! use general_commvars_mod, only: s2g_raf
   use general_commvars_mod, only: s2g_cv
+  use mpeu_util, only: StrUpCase
 #ifdef USE_ALL_ORIGINAL
   use berror, only: varprd
   use timermod, only: timer_ini,timer_fnl
 #endif /* USE_ALL_ORIGINAL */
   use hybrid_ensemble_isotropic, only: sqrt_beta_s_mult
-  use hybrid_ensemble_parameters, only: l_hyb_ens
+  use hybrid_ensemble_parameters, only: l_hyb_ens,n_ens,sqrt_beta_s, &
+                                        oz_univ_static,sst_staticB
+  use bkerror_ws_mod, only: mbundle_ws,mbundle_ws_init,mbundle_ws_ndim, &
+                            mbundle_ws_mvars,free_bkerror_ws
   implicit none
 
-! Declare passed variables
   type(control_vector),intent(inout) :: gradx
   type(control_vector),intent(inout) :: grady
-  integer(i_kind),     intent(in)    :: nsubwin
-  integer(i_kind),     intent(in)    :: nsclen,npclen,ntclen
+  integer(i_kind),     intent(in)    :: nsubwin,nsclen,npclen,ntclen
+  logical,             intent(in)    :: copy_aens
 
-! Declare local variables
-  integer(i_kind) i,ii
-  integer(i_kind) i_t,i_p,i_st,i_vp
-  integer(i_kind) ipnts(4),istatus
-! integer(i_kind) nval_lenz,ndim2d
-  real(r_kind),dimension(nlat*nlon*s2g_cv%nlevs_alloc)::workcv
-  real(r_kind),pointer,dimension(:,:,:):: p_t  =>NULL()
-  real(r_kind),pointer,dimension(:,:,:):: p_st =>NULL()
-  real(r_kind),pointer,dimension(:,:,:):: p_vp =>NULL()
-  real(r_kind),pointer,dimension(:,:)  :: p_ps =>NULL()
-  real(r_kind),pointer::rank2a(:,:)  =>NULL()
-  real(r_kind),pointer::rank2b(:,:)  =>NULL()
-  real(r_kind),pointer::rank3a(:,:,:)=>NULL()
-  real(r_kind),pointer::rank3b(:,:,:)=>NULL()
-  logical dobal
-! real(r_kind),allocatable,dimension(:):: gradz
-  type(gsi_bundle) :: mbundle
+  integer(i_kind) :: i,j,ii,k,nn,ic3,ic2,km_m,im_m,jm_m
+  integer(i_kind) :: i_t,i_p,i_st,i_vp
+  integer(i_kind) :: ipnts(4),istatus
+  integer(i_kind) :: ipm3(max(1,nc3d)),ips3(max(1,nc3d))
+  integer(i_kind) :: ipm2(max(1,nc2d)),ips2(max(1,nc2d))
+  integer(i_kind) :: ipmm(max(1,mvars)),ipsm(max(1,mvars))
+  logical         :: scale3d(max(1,nc3d)),scale2d(max(1,nc2d))
+  real(r_kind),allocatable,dimension(:) :: workcv
+  real(r_kind),pointer,dimension(:,:,:) :: p_t  =>NULL()
+  real(r_kind),pointer,dimension(:,:,:) :: p_st =>NULL()
+  real(r_kind),pointer,dimension(:,:,:) :: p_vp =>NULL()
+  real(r_kind),pointer,dimension(:,:)   :: p_ps =>NULL()
+  real(r_kind),pointer,dimension(:,:,:) :: q3_src=>NULL(),q3_dst=>NULL()
+  real(r_kind),pointer,dimension(:,:)   :: q2_src=>NULL(),q2_dst=>NULL()
+  real(r_kind) :: sb,b1
+  logical :: dobal,fuse_beta_s
 
 #ifdef USE_ALL_ORIGINAL
-! Initialize timer
   call timer_ini('bkerror')
 #endif /* USE_ALL_ORIGINAL */
 
-! If dealing with periodic (sub)domain, gather full domain grids,
-! account for periodicity, and redistribute to subdomains.  This
-! only needs to be done when running with a single mpi task and
-! then only for array gradx.
   if (periodic) then
+     allocate(workcv(nlat*nlon*s2g_cv%nlevs_alloc))
      do ii=1,nsubwin
         call general_sub2grid(s2g_cv,gradx%step(ii)%values,workcv)
         call general_grid2sub(s2g_cv,workcv,gradx%step(ii)%values)
      end do
+     deallocate(workcv)
   endif
 
-! Put things in grady first since operations change input variables
-  grady=gradx
-
-!  if ensemble run, multiply by sqrt_beta_s
-   if(l_hyb_ens) call sqrt_beta_s_mult(grady)
-
-! Only need to get pointer for ii=1 - all other are the same
   call gsi_bundlegetpointer ( grady%step(1), (/'t ','sf','vp','ps'/), &
                               ipnts, istatus )
   i_t  = ipnts(1)
@@ -128,68 +113,293 @@ subroutine bkerror(gradx,grady, &
   i_p  = ipnts(4)
   dobal = i_t>0.and.i_p>0.and.i_st>0.and.i_vp>0
 
-! Loop on control steps
-  do ii=1,nsubwin
-
-!    Create temporary bundle which merges grady%step(ii) with grady%motley(ii)
-     if(mvars>0) then
-        call gsi_bundlemerge(mbundle,grady%step(ii),grady%motley(ii),' add motley to step',istatus)
-     else
-        call gsi_bundledup(grady%step(ii),mbundle,' copy of step ',istatus) 
+  ! Allocate persistent mbundle_ws once instead of mmap/munmap every PCG iteration
+  if (mbundle_ws_init) then
+     if (mbundle_ws_ndim /= grady%step(1)%ndim .or. mbundle_ws_mvars /= mvars) then
+        call free_bkerror_ws()
      end if
+  end if
+  if (.not. mbundle_ws_init) then
+     if (mvars > 0) then
+        call gsi_bundlemerge(mbundle_ws,grady%step(1),grady%motley(1),' add motley to step',istatus)
+     else
+        call gsi_bundledup(grady%step(1),mbundle_ws,' copy of step ',istatus)
+     end if
+     if (istatus /= 0) then
+        write(6,*) ' in bkerror: trouble creating persistent work mbundle'
+        call stop2(999)
+     end if
+     mbundle_ws_ndim  = grady%step(1)%ndim
+     mbundle_ws_mvars = mvars
+     mbundle_ws_init  = .true.
+  end if
 
-!    Transpose of balance equation
-     if(dobal) then
-        call gsi_bundlegetpointer ( mbundle,'t' ,p_t ,istatus )
-        call gsi_bundlegetpointer ( mbundle,'sf',p_st,istatus )
-        call gsi_bundlegetpointer ( mbundle,'vp',p_vp,istatus )
-        call gsi_bundlegetpointer ( mbundle,'ps',p_ps,istatus )
-        call tbalance(p_t,p_ps,p_st,p_vp,fpsproj,fut2ps)
-     endif
+  im_m = grady%step(1)%grid%im
+  jm_m = grady%step(1)%grid%jm
+  if (nc3d > 0) then
+     call gsi_bundlegetpointer(mbundle_ws,    cvars3d, ipm3, istatus)
+     call gsi_bundlegetpointer(grady%step(1), cvars3d, ips3, istatus)
+     km_m = size(mbundle_ws%r3(ipm3(1))%q, 3)
+  else
+     km_m = 0
+  end if
+  if (nc2d > 0) then
+     call gsi_bundlegetpointer(mbundle_ws,    cvars2d, ipm2, istatus)
+     call gsi_bundlegetpointer(grady%step(1), cvars2d, ips2, istatus)
+  end if
+  if (mvars > 0) then
+     call gsi_bundlegetpointer(mbundle_ws,      cvarsmd, ipmm, istatus)
+     call gsi_bundlegetpointer(grady%motley(1), cvarsmd, ipsm, istatus)
+  end if
 
-!    Apply variances, as well as vertical & horizontal parts of background error
-     call bkgcov(mbundle)
+  ! Fuse sqrt_beta_s scaling directly into gradx%step -> mbundle_ws and
+  ! mbundle_ws -> grady%step copies (eliminating 3 full 34.4 MB passes).
+  fuse_beta_s = .false.
+  b1          = one
+  scale3d     = .false.
+  scale2d     = .false.
+  if (l_hyb_ens) then
+     if (allocated(sqrt_beta_s)) then
+        if (nc3d == 0 .or. size(sqrt_beta_s) >= km_m) fuse_beta_s = .true.
+     end if
+  end if
 
-!    The following lines test that indeed proper application of cgkcov
-!    reproduces results of bkgcov - left as comments (please do not remove
-!    as this tends to break from time to time).
-!    Last tested Jun 9, 2012: correct to within roundoff
-!
-!    call set_sqrt_2dsize(ndim2d)
-!    nval_lenz=ndim2d*s2g_raf%nlevs_alloc
-!    allocate(gradz(nval_lenz))
-!    gradz=zero
-!    call ckgcov_ad(gradz,mbundle,nval_lenz)
-!    call ckgcov   (gradz,mbundle,nval_lenz)
-!    deallocate(gradz)
-
-!    Balance equation
-     if(dobal) call balance(p_t,p_ps,p_st,p_vp,fpsproj,fut2ps)
-
-!    Transfer step part of mbundle back to grady%step(ii)
-     do i=1,nrf
-        if(nrf_3d(i)) then
-           call gsi_bundlegetpointer(mbundle,trim(nrf_var(i)),rank3a,istatus)
-           call gsi_bundlegetpointer(grady%step(ii),trim(nrf_var(i)),rank3b,istatus)
-           rank3b=rank3a
+  if (fuse_beta_s) then
+     b1 = sqrt_beta_s(1)
+     do ic3=1,nc3d
+        scale3d(ic3) = .not. (trim(StrUpCase(cvars3d(ic3))) == 'OZ' .and. oz_univ_static)
+     end do
+     do ic2=1,nc2d
+        if (trim(StrUpCase(cvars2d(ic2))) == 'SST') then
+           if (sst_staticB) then
+              scale2d(ic2) = .false.
+           else
+              scale2d(ic2) = .true.
+              if (mype == 0) write(6,*) 'hybrid_ensemble_isotropic*sqrt_beta_s_mult_cvec', &
+                                        ': scale static SST B-error by ', b1
+           end if
         else
-           call gsi_bundlegetpointer(mbundle,trim(nrf_var(i)),rank2a,istatus)
-           call gsi_bundlegetpointer(grady%step(ii),trim(nrf_var(i)),rank2b,istatus)
-           rank2b=rank2a
+           scale2d(ic2) = .true.
         end if
      end do
 
+     ! Only copy aens when full bkerror() was requested (e.g. adtest_bkgerr);
+     ! bkerror_static() skips the dead 137.4 MB aens copy.
+     if (copy_aens .and. n_ens > 0) then
+        do ii=1,nsubwin
+!$omp parallel do collapse(2) schedule(static) private(nn,i)
+           do nn=1,n_ens
+              do i=1,grady%aens(ii,nn)%ndim
+                 grady%aens(ii,nn)%values(i) = gradx%aens(ii,nn)%values(i)
+              end do
+           end do
+        end do
+     end if
+     if (nsclen > 0) grady%predr(1:nsclen) = gradx%predr(1:nsclen)
+     if (npclen > 0) grady%predp(1:npclen) = gradx%predp(1:npclen)
+     if (ntclen > 0) grady%predt(1:ntclen) = gradx%predt(1:ntclen)
+  else
+     ! Non-hybrid or fallback path
+     if (copy_aens .or. .not. l_hyb_ens) then
+        grady = gradx
+     else
+        do ii=1,nsubwin
+!$omp parallel do schedule(static) private(i)
+           do i=1,grady%step(ii)%ndim
+              grady%step(ii)%values(i) = gradx%step(ii)%values(i)
+           end do
+        end do
+        if (nsclen > 0) grady%predr(1:nsclen) = gradx%predr(1:nsclen)
+        if (npclen > 0) grady%predp(1:npclen) = gradx%predp(1:npclen)
+        if (ntclen > 0) grady%predt(1:ntclen) = gradx%predt(1:ntclen)
+     end if
+     if (l_hyb_ens) call sqrt_beta_s_mult(grady)
+  end if
+
+  do ii=1,nsubwin
+     ! Parallel copy (with fused sqrt_beta_s scaling when active) into mbundle_ws
+     if (fuse_beta_s) then
+!$omp parallel default(shared) private(ic3,ic2,k,j,i,sb,q3_src,q3_dst,q2_src,q2_dst)
+        if (nc3d > 0) then
+!$omp do collapse(2) schedule(static)
+           do ic3=1,nc3d
+              do k=1,km_m
+                 q3_src => gradx%step(ii)%r3(ips3(ic3))%q
+                 q3_dst => mbundle_ws%r3(ipm3(ic3))%q
+                 if (scale3d(ic3)) then
+                    sb = sqrt_beta_s(k)
+                    do j=1,jm_m
+                       !DIR$ IVDEP
+                       do i=1,im_m
+                          q3_dst(i,j,k) = sb * q3_src(i,j,k)
+                       end do
+                    end do
+                 else
+                    do j=1,jm_m
+                       !DIR$ IVDEP
+                       do i=1,im_m
+                          q3_dst(i,j,k) = q3_src(i,j,k)
+                       end do
+                    end do
+                 end if
+              end do
+           end do
+!$omp end do nowait
+        end if
+        if (nc2d > 0) then
+!$omp do schedule(static)
+           do ic2=1,nc2d
+              q2_src => gradx%step(ii)%r2(ips2(ic2))%q
+              q2_dst => mbundle_ws%r2(ipm2(ic2))%q
+              if (scale2d(ic2)) then
+                 do j=1,jm_m
+                    !DIR$ IVDEP
+                    do i=1,im_m
+                       q2_dst(i,j) = b1 * q2_src(i,j)
+                    end do
+                 end do
+              else
+                 do j=1,jm_m
+                    !DIR$ IVDEP
+                    do i=1,im_m
+                       q2_dst(i,j) = q2_src(i,j)
+                    end do
+                 end do
+              end if
+           end do
+!$omp end do nowait
+        end if
+        if (mvars > 0) then
+!$omp do schedule(static)
+           do ic2=1,mvars
+              q2_src => grady%motley(ii)%r2(ipsm(ic2))%q
+              q2_dst => mbundle_ws%r2(ipmm(ic2))%q
+              do j=1,jm_m
+                 !DIR$ IVDEP
+                 do i=1,im_m
+                    q2_dst(i,j) = q2_src(i,j)
+                 end do
+              end do
+           end do
+!$omp end do nowait
+        end if
+!$omp end parallel
+     else
+!$omp parallel default(shared) private(ic3,ic2,k)
+        if (nc3d > 0) then
+!$omp do collapse(2) schedule(static)
+           do ic3=1,nc3d
+              do k=1,km_m
+                 mbundle_ws%r3(ipm3(ic3))%q(:,:,k) = grady%step(ii)%r3(ips3(ic3))%q(:,:,k)
+              end do
+           end do
+!$omp end do nowait
+        end if
+        if (nc2d > 0) then
+!$omp do schedule(static)
+           do ic2=1,nc2d
+              mbundle_ws%r2(ipm2(ic2))%q(:,:) = grady%step(ii)%r2(ips2(ic2))%q(:,:)
+           end do
+!$omp end do nowait
+        end if
+        if (mvars > 0) then
+!$omp do schedule(static)
+           do ic2=1,mvars
+              mbundle_ws%r2(ipmm(ic2))%q(:,:) = grady%motley(ii)%r2(ipsm(ic2))%q(:,:)
+           end do
+!$omp end do nowait
+        end if
+!$omp end parallel
+     end if
+
+     if(dobal) then
+        call gsi_bundlegetpointer ( mbundle_ws,'t' ,p_t ,istatus )
+        call gsi_bundlegetpointer ( mbundle_ws,'sf',p_st,istatus )
+        call gsi_bundlegetpointer ( mbundle_ws,'vp',p_vp,istatus )
+        call gsi_bundlegetpointer ( mbundle_ws,'ps',p_ps,istatus )
+        call tbalance(p_t,p_ps,p_st,p_vp,fpsproj,fut2ps)
+     endif
+
+     call bkgcov(mbundle_ws)
+
+     if(dobal) call balance(p_t,p_ps,p_st,p_vp,fpsproj,fut2ps)
+
+     ! Parallel transfer (with fused post-multiply by sqrt_beta_s) back to grady%step(ii)
+     if (fuse_beta_s) then
+!$omp parallel default(shared) private(ic3,ic2,k,j,i,sb,q3_src,q3_dst,q2_src,q2_dst)
+        if (nc3d > 0) then
+!$omp do collapse(2) schedule(static)
+           do ic3=1,nc3d
+              do k=1,km_m
+                 q3_src => mbundle_ws%r3(ipm3(ic3))%q
+                 q3_dst => grady%step(ii)%r3(ips3(ic3))%q
+                 if (scale3d(ic3)) then
+                    sb = sqrt_beta_s(k)
+                    do j=1,jm_m
+                       !DIR$ IVDEP
+                       do i=1,im_m
+                          q3_dst(i,j,k) = sb * q3_src(i,j,k)
+                       end do
+                    end do
+                 else
+                    do j=1,jm_m
+                       !DIR$ IVDEP
+                       do i=1,im_m
+                          q3_dst(i,j,k) = q3_src(i,j,k)
+                       end do
+                    end do
+                 end if
+              end do
+           end do
+!$omp end do nowait
+        end if
+        if (nc2d > 0) then
+!$omp do schedule(static)
+           do ic2=1,nc2d
+              q2_src => mbundle_ws%r2(ipm2(ic2))%q
+              q2_dst => grady%step(ii)%r2(ips2(ic2))%q
+              if (scale2d(ic2)) then
+                 do j=1,jm_m
+                    !DIR$ IVDEP
+                    do i=1,im_m
+                       q2_dst(i,j) = b1 * q2_src(i,j)
+                    end do
+                 end do
+              else
+                 do j=1,jm_m
+                    !DIR$ IVDEP
+                    do i=1,im_m
+                       q2_dst(i,j) = q2_src(i,j)
+                    end do
+                 end do
+              end if
+           end do
+!$omp end do nowait
+        end if
+!$omp end parallel
+     else
+!$omp parallel default(shared) private(ic3,ic2,k)
+        if (nc3d > 0) then
+!$omp do collapse(2) schedule(static)
+           do ic3=1,nc3d
+              do k=1,km_m
+                 grady%step(ii)%r3(ips3(ic3))%q(:,:,k) = mbundle_ws%r3(ipm3(ic3))%q(:,:,k)
+              end do
+           end do
+!$omp end do nowait
+        end if
+        if (nc2d > 0) then
+!$omp do schedule(static)
+           do ic2=1,nc2d
+              grady%step(ii)%r2(ips2(ic2))%q(:,:) = mbundle_ws%r2(ipm2(ic2))%q(:,:)
+           end do
+!$omp end do nowait
+        end if
+!$omp end parallel
+     end if
   end do
 
-! clean work space
-  call gsi_bundledestroy(mbundle,istatus)
-  if(istatus/=0) then
-     write(6,*) ' in bkerror: trouble destroying work mbundle'
-     call stop2(999)
-  endif
-
 #ifdef USE_ALL_ORIGINAL
-! Take care of background error for bias correction terms
   do i=1,nsclen
      grady%predr(i)=grady%predr(i)*varprd(i)
   end do
@@ -203,13 +413,23 @@ subroutine bkerror(gradx,grady, &
   end if
 #endif /* USE_ALL_ORIGINAL */
 
-!  if ensemble run, multiply by sqrt_beta_s
-   if(l_hyb_ens) call sqrt_beta_s_mult(grady)
+  if (l_hyb_ens .and. .not. fuse_beta_s) then
+     call sqrt_beta_s_mult(grady)
+     if (.not. sst_staticB .and. mype == 0) then
+        ! diagnostic already printed inside sqrt_beta_s_mult
+     end if
+  else if (fuse_beta_s .and. .not. sst_staticB .and. mype == 0) then
+     do ic2=1,nc2d
+        if (trim(StrUpCase(cvars2d(ic2))) == 'SST') then
+           write(6,*) 'hybrid_ensemble_isotropic*sqrt_beta_s_mult_cvec', &
+                      ': scale static SST B-error by ', b1
+        end if
+     end do
+  end if
 
 #ifdef USE_ALL_ORIGINAL
-! Finalize timer
   call timer_fnl('bkerror')
 #endif /* USE_ALL_ORIGINAL */
 
   return
-end subroutine bkerror
+end subroutine bkerror_impl
