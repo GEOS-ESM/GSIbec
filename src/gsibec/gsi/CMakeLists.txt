@@ -30,6 +30,7 @@ general_commvars_mod.f90
 general_specmod.F90
 general_spectral_transforms.f90
 general_sub2grid_mod.f90
+gsi_persist_comm.c
 general_transform.F90
 genqsat.F90
 gengrid_vars.f90

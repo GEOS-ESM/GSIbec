@@ -87,7 +87,8 @@ module hybrid_ensemble_isotropic
 !
 !$$$ end documentation block
 
-  use m_kinds, only: r_kind,i_kind,r_single
+  use, intrinsic :: iso_c_binding, only: c_ptr, c_null_ptr, c_size_t, c_f_pointer, c_associated
+  use m_kinds, only: r_kind,i_kind,i_long,r_single,r_double
   use m_mpimod, only: mype
   use gsi_bundlemod, only: gsi_bundlecreate
   use gsi_bundlemod, only: gsi_bundleset
@@ -180,6 +181,12 @@ module hybrid_ensemble_isotropic
   real(r_kind),allocatable,dimension(:,:,:)   :: spread2d
   real(r_kind),allocatable,dimension(:,:,:,:) :: spread3d
 
+  ! Persistent pinned workspaces for zero-copy grd_loc transpose in bkgcov_a_en_new_factorization
+  type(c_ptr), save :: c_a_en_work_persist = c_null_ptr
+  real(r_kind), pointer, contiguous, save :: a_en_work_4d(:,:,:,:) => null()
+  real(r_kind), pointer, contiguous, save :: a_en_work_1d(:)       => null()
+  real(r_kind), allocatable, save         :: hwork_persist(:,:,:,:)
+
 !    following is for special subdomain to slab variables used when internally generating ensemble members
 
   integer(i_kind) nval2f,nscl
@@ -190,6 +197,22 @@ module hybrid_ensemble_isotropic
   logical,parameter:: debug=.false.
 
   logical,parameter:: lsqrtb=.false. ! _RT: deactivated
+
+! L1/L2 cache-tiled, pre-packed vertical recursive filter tables
+  integer(i_kind), parameter :: RFZ_IBLK = 16_i_kind
+#ifdef RFZ_COEFF_R4
+  integer(i_kind), parameter :: rfz_c_kind = r_single
+#else
+  integer(i_kind), parameter :: rfz_c_kind = r_kind
+#endif
+
+  logical,         save :: rfz_packed_valid = .false.
+  integer(i_kind), save :: rfz_ntiles_int   = 0
+  integer(i_kind), save :: rfz_ntiles_all   = 0
+  integer(i_kind), allocatable, save :: rfz_int_len(:), rfz_int_src(:), rfz_int_dst(:)
+  integer(i_kind), allocatable, save :: rfz_all_len(:), rfz_all_off(:)
+  real(rfz_c_kind), allocatable, save :: rfz_p1_fwd(:,:,:,:), rfz_p1_bck(:,:,:,:)
+  real(rfz_c_kind), allocatable, save :: rfz_p3_fwd(:,:,:,:), rfz_p3_bck(:,:,:,:)
 
 contains
 
@@ -860,6 +883,9 @@ subroutine normal_new_factorization_rf_z
 
     write(6,*)'in normal_new_factorization_rf_z, min,max(diag)=',minval(diag),maxval(diag)
   end if
+
+  call build_rfz_packed_tables_()
+
   return
 
 end subroutine normal_new_factorization_rf_z
@@ -1705,27 +1731,6 @@ end subroutine normal_new_factorization_rf_y
   end subroutine rescale_ensemble_rh_perturbations
 
   subroutine destroy_ensemble
-!$$$  subprogram documentation block
-!                .      .    .                                       .
-! subprogram:    destroy_ensemble       deallocate space for ensembles
-!   prgmmr: parrish          org: np22                date: 2009-06-16
-!
-! abstract: deallocate space for ensemble perturbations used with the 
-!             hybrid ensemble option.
-!
-! program history log:
-!   2009-06-16  parrish
-!   2011-02-28  parrish, replace specific ensemble perturbation arrays with pseudo-bundle en_perts array
-!
-!   input argument list:
-!
-!   output argument list:
-!
-! attributes:
-!   language: f90
-!   machine:  ibm RS/6000 SP
-!
-!$$$
     use hybrid_ensemble_parameters, only: l_hyb_ens,n_ens,ntlevs_ens
     use hybrid_ensemble_parameters, only: en_perts,ps_bar
     implicit none
@@ -1733,6 +1738,7 @@ end subroutine normal_new_factorization_rf_y
     integer(i_kind) istatus,n,m
 
     if(l_hyb_ens) then
+       call free_grd_loc_persist_ws_()
        do m=1,ntlevs_ens
           do n=1,n_ens
              call gsi_bundleunset(en_perts(n,m),istatus)
@@ -1746,7 +1752,6 @@ end subroutine normal_new_factorization_rf_y
        deallocate(en_perts)
     end if
     return
-
   end subroutine destroy_ensemble
 
   subroutine ensemble_forward_model(cvec,a_en,ibin)
@@ -3544,6 +3549,7 @@ subroutine bkerror_a_en(gradx,grady)
   call timer_ini('bkerror_a_en')
 #endif /* USE_ALL_ORIGINAL */
 
+#ifdef USE_ORIG
 ! Put things in grady first since operations change input variables
   call gsi_bundlegetpointer ( grady%aens(1,1),'a_en',ip,istatus)
   if(istatus/=0) then
@@ -3576,6 +3582,11 @@ subroutine bkerror_a_en(gradx,grady)
 
 !  multiply by sqrt_beta_e_mult
   call sqrt_beta_e_mult(grady)
+#else
+  do ii = 1, nsubwin
+    call bkgcov_a_en_fused_(gradx%aens(ii, 1:n_ens), grady%aens(ii, 1:n_ens))
+  end do
+#endif
 
 ! Finalize timer
 #ifdef USE_ALL_ORIGINAL
@@ -3586,34 +3597,7 @@ subroutine bkerror_a_en(gradx,grady)
 end subroutine bkerror_a_en
 
 subroutine bkgcov_a_en_new_factorization(a_en)
-!$$$  subprogram documentation block
-!                .      .    .                                       .
-! subprogram:    bkgcov_a_en copy of bkgcov for hybrid ens var a_en 
-!   prgmmr: parrish        org: np22                date: 2009-09-17
-!
-! abstract: copy of bkgcov to apply localization with recursive filters
-!            to hybrid ensemble control variable a_en.
-!
-! program history log:
-!   2009-09-17  parrish
-!   2010-02-20  parrish, adapt for dual resolution
-!   2010-05-21  todling, update to use bundle
-!   2010-07-02  parrish, modify arguments to call sf_xy to allow for vertical variation
-!                 of horizontal localization length
-!
-!   input argument list:
-!     a_en     - control variable for ensemble contribution to background error
-!     nlevs    - number of vertical levels for smoothing
-!
-!   output argument list:
-!                 all after smoothing, combining scales
-!     a_en     - control variable for ensemble contribution to background error
-!
-! attributes:
-!   language: f90
-!   machine:  ibm RS/6000 SP
-!$$$
-  use m_kinds, only: r_kind,i_kind
+  use m_kinds, only: r_kind,i_kind,i_long
   use gridmod, only: regional
   use hybrid_ensemble_parameters, only: n_ens,grd_loc
   use general_sub2grid_mod, only: general_sub2grid,general_grid2sub
@@ -3622,16 +3606,10 @@ subroutine bkgcov_a_en_new_factorization(a_en)
 
   implicit none
 
-! Passed Variables
-! real(r_kind),dimension(grd_loc%latlon1n,n_ens),intent(inout) :: a_en
   type(gsi_bundle),intent(inout) :: a_en(n_ens)
 
-! Local Variables
-  integer(i_kind) ii,k,iflg,iadvance,iback,is,ie,ipnt,istatus
-  real(r_kind) hwork(grd_loc%inner_vars,grd_loc%nlat,grd_loc%nlon,grd_loc%kbegin_loc:grd_loc%kend_alloc)
-  real(r_kind),allocatable,dimension(:):: a_en_work
-
-  iflg=1
+  integer(i_kind) :: k,iadvance,iback,ipnt,istatus,ndim_1
+  integer(i_long) :: is,ie
 
   call gsi_bundlegetpointer(a_en(1),'a_en',ipnt,istatus)
   if(istatus/=0) then
@@ -3639,54 +3617,50 @@ subroutine bkgcov_a_en_new_factorization(a_en)
      call stop2(999)
   endif
 
-! Apply vertical smoother on each ensemble member
-! To avoid my having to touch the general sub2grid and grid2sub,
-! get copy for ensemble components to work array
-  allocate(a_en_work(n_ens*a_en(1)%ndim),stat=istatus)
-  if(istatus/=0) then
-     write(6,*)'bkgcov_a_en_new_factorization: trouble in alloc(a_en_work)'
-     call stop2(999)
-  endif
+  ! Lazy safety guard if bkgcov_a_en is ever called before init_grd_loc_persist_ws_
+  if (.not. c_associated(c_a_en_work_persist)) then
+     call init_grd_loc_persist_ws_()
+  end if
+
+  ndim_1 = a_en(1)%ndim
+
+! Apply vertical smoother on each ensemble member & pack into persistent pinned workspace
   iadvance=1 ; iback=2
-!$omp parallel do schedule(dynamic,1) private(k,ii,is,ie)
+!$omp parallel do schedule(static) private(k,is,ie)
   do k=1,n_ens
      call new_factorization_rf_z(a_en(k)%r3(ipnt)%q,iadvance,iback)
-     ii=(k-1)*a_en(1)%ndim
-     is=ii+1
-     ie=ii+a_en(1)%ndim
-     a_en_work(is:ie)=a_en(k)%values(1:a_en(k)%ndim)
+     is = int(k-1, i_long) * int(ndim_1, i_long) + 1_i_long
+     ie = is + int(ndim_1, i_long) - 1_i_long
+     a_en_work_1d(is:ie) = a_en(k)%values(1:ndim_1)
   enddo
 
 ! Convert from subdomain to full horizontal field distributed among processors
-  call general_sub2grid(grd_loc,a_en_work,hwork)
+  call general_sub2grid(grd_loc,a_en_work_4d,hwork_persist)
 
 ! Apply horizontal smoother for number of horizontal scales
   if(regional) then
      iadvance=1 ; iback=2
-     call new_factorization_rf_x(hwork,iadvance,iback,grd_loc%kend_loc+1-grd_loc%kbegin_loc)
-     call new_factorization_rf_y(hwork,iadvance,iback,grd_loc%kend_loc+1-grd_loc%kbegin_loc)
+     call new_factorization_rf_x(hwork_persist,iadvance,iback,grd_loc%kend_loc+1-grd_loc%kbegin_loc)
+     call new_factorization_rf_y(hwork_persist,iadvance,iback,grd_loc%kend_loc+1-grd_loc%kbegin_loc)
      iadvance=2 ; iback=1
-     call new_factorization_rf_y(hwork,iadvance,iback,grd_loc%kend_loc+1-grd_loc%kbegin_loc)
-     call new_factorization_rf_x(hwork,iadvance,iback,grd_loc%kend_loc+1-grd_loc%kbegin_loc)
+     call new_factorization_rf_y(hwork_persist,iadvance,iback,grd_loc%kend_loc+1-grd_loc%kbegin_loc)
+     call new_factorization_rf_x(hwork_persist,iadvance,iback,grd_loc%kend_loc+1-grd_loc%kbegin_loc)
   else
-     call sf_xy(hwork,grd_loc%kbegin_loc,grd_loc%kend_loc)
+     call sf_xy(hwork_persist,grd_loc%kbegin_loc,grd_loc%kend_loc)
   end if
 
-! Put back onto subdomains
-  call general_grid2sub(grd_loc,hwork,a_en_work)
+! Put back onto subdomains (Zero-Copy directly into a_en_work_4d when PersistP2P is active!)
+  call general_grid2sub(grd_loc,hwork_persist,a_en_work_4d)
 
-! Retrieve ensemble components from long vector
-! Apply vertical smoother on each ensemble member
+! Retrieve ensemble components & apply adjoint vertical smoother
   iadvance=2 ; iback=1
-!$omp parallel do schedule(dynamic,1) private(k,ii,is,ie)
+!$omp parallel do schedule(static) private(k,is,ie)
   do k=1,n_ens
-     ii=(k-1)*a_en(1)%ndim
-     is=ii+1
-     ie=ii+a_en(1)%ndim
-     a_en(k)%values(1:a_en(k)%ndim)=a_en_work(is:ie)
+     is = int(k-1, i_long) * int(ndim_1, i_long) + 1_i_long
+     ie = is + int(ndim_1, i_long) - 1_i_long
+     a_en(k)%values(1:ndim_1) = a_en_work_1d(is:ie)
      call new_factorization_rf_z(a_en(k)%r3(ipnt)%q,iadvance,iback)
   enddo
-  deallocate(a_en_work)
 
   return
 end subroutine bkgcov_a_en_new_factorization
@@ -4008,6 +3982,7 @@ subroutine hybens_grid_setup
   allocate(vector(num_fields))
   vector=.false.
   call general_sub2grid_create_info(grd_loc,inner_vars,nlat_ens,nlon_ens,nsig,num_fields,regional,vector)
+  call init_grd_loc_persist_ws_()
   num_fields=max(0,nc3d)*nsig+max(0,nc2d)
   deallocate(vector)
   allocate(vector(num_fields))
@@ -5272,5 +5247,679 @@ subroutine ens_iterate_update(jiter)
 
 end subroutine ens_iterate_update
 #endif /* USE_ALL_ORIGINAL */
+
+subroutine init_grd_loc_persist_ws_
+  use hybrid_ensemble_parameters, only: grd_loc
+  use general_sub2grid_mod, only: general_sub2grid_init_comm, GSI_COMM_AUTO, &
+                                  gsi_persist_alloc_bytes
+  implicit none
+
+  integer(i_long)   :: tot_elems
+  integer(c_size_t) :: elem_bytes, nbytes
+  integer(i_kind)   :: k
+  real(r_double), pointer, contiguous :: ptr_r8(:,:,:,:) => null()
+  real(r_single), pointer, contiguous :: ptr_r4(:,:,:,:) => null()
+
+  call free_grd_loc_persist_ws_()
+  if (grd_loc%num_fields <= 0) return
+
+  tot_elems  = int(max(1, grd_loc%inner_vars), i_long) * int(max(1, grd_loc%lat2), i_long) * &
+               int(max(1, grd_loc%lon2), i_long)       * int(max(1, grd_loc%num_fields), i_long)
+  elem_bytes = int(storage_size(0.0_r_kind) / 8, c_size_t)
+  nbytes     = int(tot_elems, c_size_t) * elem_bytes
+
+  c_a_en_work_persist = gsi_persist_alloc_bytes(nbytes)
+  call c_f_pointer(c_a_en_work_persist, a_en_work_4d, &
+                   [grd_loc%inner_vars, grd_loc%lat2, grd_loc%lon2, grd_loc%num_fields])
+  call c_f_pointer(c_a_en_work_persist, a_en_work_1d, [tot_elems])
+
+  allocate(hwork_persist(grd_loc%inner_vars, grd_loc%nlat, grd_loc%nlon, &
+                         grd_loc%kbegin_loc:grd_loc%kend_alloc))
+
+  !$omp parallel do schedule(static) private(k)
+  do k = 1, grd_loc%num_fields
+     a_en_work_4d(:, :, :, k) = 0.0_r_kind
+  end do
+
+  !$omp parallel do schedule(static) private(k)
+  do k = grd_loc%kbegin_loc, grd_loc%kend_alloc
+     hwork_persist(:, :, :, k) = 0.0_r_kind
+  end do
+
+  if (r_kind == r_double) then
+     call c_f_pointer(c_a_en_work_persist, ptr_r8, &
+                      [grd_loc%inner_vars, grd_loc%lat2, grd_loc%lon2, grd_loc%num_fields])
+     call general_sub2grid_init_comm(grd_loc, GSI_COMM_AUTO, p2p_throttle=16, &
+                                     use_r8=.true., use_r4=.false., ext_g2s_r8=ptr_r8)
+  else if (r_kind == r_single) then
+     call c_f_pointer(c_a_en_work_persist, ptr_r4, &
+                      [grd_loc%inner_vars, grd_loc%lat2, grd_loc%lon2, grd_loc%num_fields])
+     call general_sub2grid_init_comm(grd_loc, GSI_COMM_AUTO, p2p_throttle=16, &
+                                     use_r8=.false., use_r4=.true., ext_g2s_r4=ptr_r4)
+  end if
+end subroutine init_grd_loc_persist_ws_
+
+#ifdef USE_BELT_ONLY
+subroutine init_grd_loc_persist_ws_
+  use hybrid_ensemble_parameters, only: grd_loc
+  use general_sub2grid_mod, only: general_sub2grid_init_comm, GSI_COMM_AUTO, &
+                                  gsi_persist_alloc_bytes
+  implicit none
+
+  integer(i_long)   :: tot_elems
+  integer(c_size_t) :: elem_bytes, nbytes
+  integer(i_kind)   :: k
+
+  call free_grd_loc_persist_ws_()
+  if (grd_loc%num_fields <= 0) return
+
+  tot_elems  = int(max(1, grd_loc%inner_vars), i_long) * int(max(1, grd_loc%lat2), i_long) * &
+               int(max(1, grd_loc%lon2), i_long)       * int(max(1, grd_loc%num_fields), i_long)
+  elem_bytes = int(storage_size(0.0_r_kind) / 8, c_size_t)
+  nbytes     = int(tot_elems, c_size_t) * elem_bytes
+
+  c_a_en_work_persist = gsi_persist_alloc_bytes(nbytes)
+  call c_f_pointer(c_a_en_work_persist, a_en_work_4d, &
+                   [grd_loc%inner_vars, grd_loc%lat2, grd_loc%lon2, grd_loc%num_fields])
+  call c_f_pointer(c_a_en_work_persist, a_en_work_1d, [tot_elems])
+
+  allocate(hwork_persist(grd_loc%inner_vars, grd_loc%nlat, grd_loc%nlon, &
+                         grd_loc%kbegin_loc:grd_loc%kend_alloc))
+
+  ! Parallel OpenMP NUMA first-touch matching static k-schedules
+  !$omp parallel do schedule(static) private(k)
+  do k = 1, grd_loc%num_fields
+     a_en_work_4d(:, :, :, k) = 0.0_r_kind
+  end do
+
+  !$omp parallel do schedule(static) private(k)
+  do k = grd_loc%kbegin_loc, grd_loc%kend_alloc
+     hwork_persist(:, :, :, k) = 0.0_r_kind
+  end do
+
+#ifdef _REAL4_
+  call general_sub2grid_init_comm(grd_loc, GSI_COMM_AUTO, p2p_throttle=16, &
+                                  use_r8=.false., use_r4=.true., ext_g2s_r4=a_en_work_4d)
+#else
+  call general_sub2grid_init_comm(grd_loc, GSI_COMM_AUTO, p2p_throttle=16, &
+                                  use_r8=.true., use_r4=.false., ext_g2s_r8=a_en_work_4d)
+#endif
+end subroutine init_grd_loc_persist_ws_
+#endif
+
+subroutine free_grd_loc_persist_ws_
+  use hybrid_ensemble_parameters, only: grd_loc
+  use general_sub2grid_mod, only: general_sub2grid_free_comm, gsi_persist_free_bytes
+  implicit none
+
+  if (grd_loc%lallocated) call general_sub2grid_free_comm(grd_loc)
+  nullify(a_en_work_4d, a_en_work_1d)
+  if (c_associated(c_a_en_work_persist)) then
+     call gsi_persist_free_bytes(c_a_en_work_persist)
+     c_a_en_work_persist = c_null_ptr
+  end if
+  if (allocated(hwork_persist)) deallocate(hwork_persist)
+
+  call free_rfz_packed_tables_()
+
+end subroutine free_grd_loc_persist_ws_
+
+subroutine free_rfz_packed_tables_()
+  implicit none
+  rfz_packed_valid = .false.
+  rfz_ntiles_int   = 0
+  rfz_ntiles_all   = 0
+  if (allocated(rfz_int_len)) deallocate(rfz_int_len)
+  if (allocated(rfz_int_src)) deallocate(rfz_int_src)
+  if (allocated(rfz_int_dst)) deallocate(rfz_int_dst)
+  if (allocated(rfz_all_len)) deallocate(rfz_all_len)
+  if (allocated(rfz_all_off)) deallocate(rfz_all_off)
+  if (allocated(rfz_p1_fwd))  deallocate(rfz_p1_fwd)
+  if (allocated(rfz_p1_bck))  deallocate(rfz_p1_bck)
+  if (allocated(rfz_p3_fwd))  deallocate(rfz_p3_fwd)
+  if (allocated(rfz_p3_bck))  deallocate(rfz_p3_bck)
+end subroutine free_rfz_packed_tables_
+
+subroutine build_rfz_packed_tables_()
+  use hybrid_ensemble_parameters, only: grd_ens
+  implicit none
+
+  integer(i_kind) :: lat1, lon1, lat2, lon2, nxy, nz
+  integer(i_kind) :: i0, j0, it, l, k, ij, tlen, nti_col
+
+  call free_rfz_packed_tables_()
+
+  lat2 = grd_ens%lat2 ; lon2 = grd_ens%lon2
+  lat1 = lat2 - 2     ; lon1 = lon2 - 2
+  nxy  = grd_ens%latlon11
+  nz   = grd_ens%nsig
+  if (lat1 <= 0 .or. lon1 <= 0 .or. nz < 3) return
+
+  ! Phase 1 tile map: interior (2:lat2-1, 2:lon2-1) -> sub_vars0_r8 (1:lat1, 1:lon1)
+  nti_col        = (lat1 + RFZ_IBLK - 1) / RFZ_IBLK
+  rfz_ntiles_int = nti_col * lon1
+  allocate(rfz_int_len(rfz_ntiles_int), rfz_int_src(rfz_ntiles_int), rfz_int_dst(rfz_ntiles_int))
+  it = 0
+  do j0 = 1, lon1
+     do i0 = 1, lat1, RFZ_IBLK
+        it = it + 1
+        rfz_int_len(it) = min(RFZ_IBLK, lat1 - i0 + 1)
+        rfz_int_src(it) = j0 * lat2 + i0              ! 0-based flat offset in (lat2, lon2)
+        rfz_int_dst(it) = (j0 - 1) * lat1 + (i0 - 1)  ! 0-based flat offset in (lat1, lon1)
+     end do
+  end do
+
+  ! Phase 3 tile map: full (1:lat2*lon2)
+  rfz_ntiles_all = (nxy + RFZ_IBLK - 1) / RFZ_IBLK
+  allocate(rfz_all_len(rfz_ntiles_all), rfz_all_off(rfz_ntiles_all))
+  do it = 1, rfz_ntiles_all
+     i0              = (it - 1) * RFZ_IBLK
+     rfz_all_off(it) = i0
+     rfz_all_len(it) = min(RFZ_IBLK, nxy - i0)
+  end do
+
+  allocate(rfz_p1_fwd(RFZ_IBLK, 4, nz, rfz_ntiles_int))
+  allocate(rfz_p1_bck(RFZ_IBLK, 3, nz, rfz_ntiles_int))
+  allocate(rfz_p3_fwd(RFZ_IBLK, 3, nz, rfz_ntiles_all))
+  allocate(rfz_p3_bck(RFZ_IBLK, 4, nz, rfz_ntiles_all))
+
+  ! Parallel NUMA first-touch matching Phase 1 static schedule
+!$omp parallel do schedule(static) private(it,tlen,k,l,ij)
+  do it = 1, rfz_ntiles_int
+     rfz_p1_fwd(:,:,:,it) = 0.0_rfz_c_kind
+     rfz_p1_bck(:,:,:,it) = 0.0_rfz_c_kind
+     tlen = rfz_int_len(it)
+     do k = 1, nz
+        do l = 1, tlen
+           ij = rfz_int_src(it) + l
+           rfz_p1_fwd(l, 1, k, it) = real(znorm_new(ij, k),  rfz_c_kind)
+           rfz_p1_fwd(l, 2, k, it) = real(fmatz(ij, 1, k, 1), rfz_c_kind)
+           rfz_p1_fwd(l, 3, k, it) = real(fmatz(ij, 2, k, 1), rfz_c_kind)
+           rfz_p1_fwd(l, 4, k, it) = real(fmat0z(ij, k, 1),   rfz_c_kind)
+           if (k <= nz - 1) rfz_p1_bck(l, 1, k, it) = real(fmatz(ij, 1, k+1, 2), rfz_c_kind)
+           if (k <= nz - 2) rfz_p1_bck(l, 2, k, it) = real(fmatz(ij, 2, k+2, 2), rfz_c_kind)
+           rfz_p1_bck(l, 3, k, it) = real(fmat0z(ij, k, 2), rfz_c_kind)
+        end do
+     end do
+  end do
+
+  ! Parallel NUMA first-touch matching Phase 3 static schedule
+!$omp parallel do schedule(static) private(it,tlen,k,l,ij)
+  do it = 1, rfz_ntiles_all
+     rfz_p3_fwd(:,:,:,it) = 0.0_rfz_c_kind
+     rfz_p3_bck(:,:,:,it) = 0.0_rfz_c_kind
+     tlen = rfz_all_len(it)
+     do k = 1, nz
+        do l = 1, tlen
+           ij = rfz_all_off(it) + l
+           rfz_p3_fwd(l, 1, k, it) = real(fmatz(ij, 1, k, 2), rfz_c_kind)
+           rfz_p3_fwd(l, 2, k, it) = real(fmatz(ij, 2, k, 2), rfz_c_kind)
+           rfz_p3_fwd(l, 3, k, it) = real(fmat0z(ij, k, 2),   rfz_c_kind)
+           if (k <= nz - 1) rfz_p3_bck(l, 1, k, it) = real(fmatz(ij, 1, k+1, 1), rfz_c_kind)
+           if (k <= nz - 2) rfz_p3_bck(l, 2, k, it) = real(fmatz(ij, 2, k+2, 1), rfz_c_kind)
+           rfz_p3_bck(l, 3, k, it) = real(fmat0z(ij, k, 1),  rfz_c_kind)
+           rfz_p3_bck(l, 4, k, it) = real(znorm_new(ij, k),  rfz_c_kind)
+        end do
+     end do
+  end do
+
+  rfz_packed_valid = .true.
+end subroutine build_rfz_packed_tables_
+
+pure subroutine rfz_p1_tile16_(nz, x_in, x_base, nxy, y_out, y_base, nxy_int, sbe, cfwd, cbck, buf)
+  use m_kinds, only: i_llong
+  implicit none
+  !DIR$ ATTRIBUTES FORCEINLINE :: rfz_p1_tile16_
+  integer(i_kind),  intent(in)    :: nz, nxy, nxy_int
+  integer(i_llong), intent(in)    :: x_base, y_base
+  real(r_kind),     intent(in)    :: x_in(*), sbe(nz)
+  real(r_kind),     intent(inout) :: y_out(*), buf(RFZ_IBLK, nz)
+  real(rfz_c_kind), intent(in)    :: cfwd(RFZ_IBLK, 4, nz), cbck(RFZ_IBLK, 3, nz)
+  real(r_kind)     :: u0(RFZ_IBLK), u1(RFZ_IBLK), u2(RFZ_IBLK), sb
+  integer(i_kind)  :: k, l
+  integer(i_llong) :: kx, ky, step_x, step_y
+
+  step_x = int(nxy, i_llong)
+  step_y = int(nxy_int, i_llong)
+  kx     = x_base
+
+  sb = sbe(1)
+  !DIR$ IVDEP
+  do l = 1, RFZ_IBLK
+     u2(l)    = real(cfwd(l,4,1), r_kind) * (real(cfwd(l,1,1), r_kind) * (sb * x_in(kx+l)))
+     buf(l,1) = u2(l)
+  end do
+
+  kx = kx + step_x
+  sb = sbe(2)
+  !DIR$ IVDEP
+  do l = 1, RFZ_IBLK
+     u1(l)    = real(cfwd(l,1,2), r_kind) * (sb * x_in(kx+l))
+     u1(l)    = u1(l) - real(cfwd(l,2,2), r_kind) * u2(l)
+     u1(l)    = real(cfwd(l,4,2), r_kind) * u1(l)
+     buf(l,2) = u1(l)
+  end do
+
+  do k = 3, nz
+     kx = kx + step_x
+     sb = sbe(k)
+     !DIR$ IVDEP
+     do l = 1, RFZ_IBLK
+        u0(l)    = real(cfwd(l,1,k), r_kind) * (sb * x_in(kx+l))
+        u0(l)    = u0(l) - real(cfwd(l,2,k), r_kind) * u1(l)
+        u0(l)    = u0(l) - real(cfwd(l,3,k), r_kind) * u2(l)
+        u0(l)    = real(cfwd(l,4,k), r_kind) * u0(l)
+        buf(l,k) = u0(l)
+        u2(l)    = u1(l)
+        u1(l)    = u0(l)
+     end do
+  end do
+
+  ky = y_base + int(nz - 1, i_llong) * step_y
+  !DIR$ IVDEP
+  do l = 1, RFZ_IBLK
+     u2(l)       = real(cbck(l,3,nz), r_kind) * buf(l,nz)
+     y_out(ky+l) = u2(l)
+  end do
+
+  ky = ky - step_y
+  !DIR$ IVDEP
+  do l = 1, RFZ_IBLK
+     u1(l)       = buf(l,nz-1) - real(cbck(l,1,nz-1), r_kind) * u2(l)
+     u1(l)       = real(cbck(l,3,nz-1), r_kind) * u1(l)
+     y_out(ky+l) = u1(l)
+  end do
+
+  do k = nz - 2, 1, -1
+     ky = ky - step_y
+     !DIR$ IVDEP
+     do l = 1, RFZ_IBLK
+        u0(l)       = buf(l,k) - real(cbck(l,1,k), r_kind) * u1(l)
+        u0(l)       = u0(l) - real(cbck(l,2,k), r_kind) * u2(l)
+        u0(l)       = real(cbck(l,3,k), r_kind) * u0(l)
+        y_out(ky+l) = u0(l)
+        u2(l)       = u1(l)
+        u1(l)       = u0(l)
+     end do
+  end do
+end subroutine rfz_p1_tile16_
+
+pure subroutine rfz_p1_tileN_(tlen, nz, x_in, x_base, nxy, y_out, y_base, nxy_int, sbe, cfwd, cbck, buf)
+  use m_kinds, only: i_llong
+  implicit none
+  !DIR$ ATTRIBUTES FORCEINLINE :: rfz_p1_tileN_
+  integer(i_kind),  intent(in)    :: tlen, nz, nxy, nxy_int
+  integer(i_llong), intent(in)    :: x_base, y_base
+  real(r_kind),     intent(in)    :: x_in(*), sbe(nz)
+  real(r_kind),     intent(inout) :: y_out(*), buf(RFZ_IBLK, nz)
+  real(rfz_c_kind), intent(in)    :: cfwd(RFZ_IBLK, 4, nz), cbck(RFZ_IBLK, 3, nz)
+  real(r_kind)     :: u0(RFZ_IBLK), u1(RFZ_IBLK), u2(RFZ_IBLK), sb
+  integer(i_kind)  :: k, l
+  integer(i_llong) :: kx, ky, step_x, step_y
+
+  step_x = int(nxy, i_llong)
+  step_y = int(nxy_int, i_llong)
+  kx     = x_base
+
+  sb = sbe(1)
+  !DIR$ IVDEP
+  do l = 1, tlen
+     u2(l)    = real(cfwd(l,4,1), r_kind) * (real(cfwd(l,1,1), r_kind) * (sb * x_in(kx+l)))
+     buf(l,1) = u2(l)
+  end do
+  kx = kx + step_x
+  sb = sbe(2)
+  !DIR$ IVDEP
+  do l = 1, tlen
+     u1(l)    = real(cfwd(l,1,2), r_kind) * (sb * x_in(kx+l))
+     u1(l)    = u1(l) - real(cfwd(l,2,2), r_kind) * u2(l)
+     u1(l)    = real(cfwd(l,4,2), r_kind) * u1(l)
+     buf(l,2) = u1(l)
+  end do
+  do k = 3, nz
+     kx = kx + step_x
+     sb = sbe(k)
+     !DIR$ IVDEP
+     do l = 1, tlen
+        u0(l)    = real(cfwd(l,1,k), r_kind) * (sb * x_in(kx+l))
+        u0(l)    = u0(l) - real(cfwd(l,2,k), r_kind) * u1(l)
+        u0(l)    = u0(l) - real(cfwd(l,3,k), r_kind) * u2(l)
+        u0(l)    = real(cfwd(l,4,k), r_kind) * u0(l)
+        buf(l,k) = u0(l)
+        u2(l)    = u1(l)
+        u1(l)    = u0(l)
+     end do
+  end do
+  ky = y_base + int(nz - 1, i_llong) * step_y
+  !DIR$ IVDEP
+  do l = 1, tlen
+     u2(l)       = real(cbck(l,3,nz), r_kind) * buf(l,nz)
+     y_out(ky+l) = u2(l)
+  end do
+  ky = ky - step_y
+  !DIR$ IVDEP
+  do l = 1, tlen
+     u1(l)       = buf(l,nz-1) - real(cbck(l,1,nz-1), r_kind) * u2(l)
+     u1(l)       = real(cbck(l,3,nz-1), r_kind) * u1(l)
+     y_out(ky+l) = u1(l)
+  end do
+  do k = nz - 2, 1, -1
+     ky = ky - step_y
+     !DIR$ IVDEP
+     do l = 1, tlen
+        u0(l)       = buf(l,k) - real(cbck(l,1,k), r_kind) * u1(l)
+        u0(l)       = u0(l) - real(cbck(l,2,k), r_kind) * u2(l)
+        u0(l)       = real(cbck(l,3,k), r_kind) * u0(l)
+        y_out(ky+l) = u0(l)
+        u2(l)       = u1(l)
+        u1(l)       = u0(l)
+     end do
+  end do
+end subroutine rfz_p1_tileN_
+
+pure subroutine rfz_p3_tile16_(nz, x_in, x_base, y_out, y_base, nxy, sbe, cfwd, cbck, buf)
+  use m_kinds, only: i_llong
+  implicit none
+  !DIR$ ATTRIBUTES FORCEINLINE :: rfz_p3_tile16_
+  integer(i_kind),  intent(in)    :: nz, nxy
+  integer(i_llong), intent(in)    :: x_base, y_base
+  real(r_kind),     intent(in)    :: x_in(*), sbe(nz)
+  real(r_kind),     intent(inout) :: y_out(*), buf(RFZ_IBLK, nz)
+  real(rfz_c_kind), intent(in)    :: cfwd(RFZ_IBLK, 3, nz), cbck(RFZ_IBLK, 4, nz)
+  real(r_kind)     :: u0(RFZ_IBLK), u1(RFZ_IBLK), u2(RFZ_IBLK), sb
+  integer(i_kind)  :: k, l
+  integer(i_llong) :: kx, ky, step
+
+  step = int(nxy, i_llong)
+  kx   = x_base
+
+  !DIR$ IVDEP
+  do l = 1, RFZ_IBLK
+     u2(l)    = real(cfwd(l,3,1), r_kind) * x_in(kx+l)
+     buf(l,1) = u2(l)
+  end do
+
+  kx = kx + step
+  !DIR$ IVDEP
+  do l = 1, RFZ_IBLK
+     u1(l)    = x_in(kx+l) - real(cfwd(l,1,2), r_kind) * u2(l)
+     u1(l)    = real(cfwd(l,3,2), r_kind) * u1(l)
+     buf(l,2) = u1(l)
+  end do
+
+  do k = 3, nz
+     kx = kx + step
+     !DIR$ IVDEP
+     do l = 1, RFZ_IBLK
+        u0(l)    = x_in(kx+l) - real(cfwd(l,1,k), r_kind) * u1(l)
+        u0(l)    = u0(l) - real(cfwd(l,2,k), r_kind) * u2(l)
+        u0(l)    = real(cfwd(l,3,k), r_kind) * u0(l)
+        buf(l,k) = u0(l)
+        u2(l)    = u1(l)
+        u1(l)    = u0(l)
+     end do
+  end do
+
+  ky = y_base + int(nz - 1, i_llong) * step
+  sb = sbe(nz)
+  !DIR$ IVDEP
+  do l = 1, RFZ_IBLK
+     u2(l)       = real(cbck(l,3,nz), r_kind) * buf(l,nz)
+     y_out(ky+l) = sb * (real(cbck(l,4,nz), r_kind) * u2(l))
+  end do
+
+  ky = ky - step
+  sb = sbe(nz-1)
+  !DIR$ IVDEP
+  do l = 1, RFZ_IBLK
+     u1(l)       = buf(l,nz-1) - real(cbck(l,1,nz-1), r_kind) * u2(l)
+     u1(l)       = real(cbck(l,3,nz-1), r_kind) * u1(l)
+     y_out(ky+l) = sb * (real(cbck(l,4,nz-1), r_kind) * u1(l))
+  end do
+
+  do k = nz - 2, 1, -1
+     ky = ky - step
+     sb = sbe(k)
+     !DIR$ IVDEP
+     do l = 1, RFZ_IBLK
+        u0(l)       = buf(l,k) - real(cbck(l,1,k), r_kind) * u1(l)
+        u0(l)       = u0(l) - real(cbck(l,2,k), r_kind) * u2(l)
+        u0(l)       = real(cbck(l,3,k), r_kind) * u0(l)
+        y_out(ky+l) = sb * (real(cbck(l,4,k), r_kind) * u0(l))
+        u2(l)       = u1(l)
+        u1(l)       = u0(l)
+     end do
+  end do
+end subroutine rfz_p3_tile16_
+
+pure subroutine rfz_p3_tileN_(tlen, nz, x_in, x_base, y_out, y_base, nxy, sbe, cfwd, cbck, buf)
+  use m_kinds, only: i_llong
+  implicit none
+  !DIR$ ATTRIBUTES FORCEINLINE :: rfz_p3_tileN_
+  integer(i_kind),  intent(in)    :: tlen, nz, nxy
+  integer(i_llong), intent(in)    :: x_base, y_base
+  real(r_kind),     intent(in)    :: x_in(*), sbe(nz)
+  real(r_kind),     intent(inout) :: y_out(*), buf(RFZ_IBLK, nz)
+  real(rfz_c_kind), intent(in)    :: cfwd(RFZ_IBLK, 3, nz), cbck(RFZ_IBLK, 4, nz)
+  real(r_kind)     :: u0(RFZ_IBLK), u1(RFZ_IBLK), u2(RFZ_IBLK), sb
+  integer(i_kind)  :: k, l
+  integer(i_llong) :: kx, ky, step
+
+  step = int(nxy, i_llong)
+  kx   = x_base
+
+  !DIR$ IVDEP
+  do l = 1, tlen
+     u2(l)    = real(cfwd(l,3,1), r_kind) * x_in(kx+l)
+     buf(l,1) = u2(l)
+  end do
+  kx = kx + step
+  !DIR$ IVDEP
+  do l = 1, tlen
+     u1(l)    = x_in(kx+l) - real(cfwd(l,1,2), r_kind) * u2(l)
+     u1(l)    = real(cfwd(l,3,2), r_kind) * u1(l)
+     buf(l,2) = u1(l)
+  end do
+  do k = 3, nz
+     kx = kx + step
+     !DIR$ IVDEP
+     do l = 1, tlen
+        u0(l)    = x_in(kx+l) - real(cfwd(l,1,k), r_kind) * u1(l)
+        u0(l)    = u0(l) - real(cfwd(l,2,k), r_kind) * u2(l)
+        u0(l)    = real(cfwd(l,3,k), r_kind) * u0(l)
+        buf(l,k) = u0(l)
+        u2(l)    = u1(l)
+        u1(l)    = u0(l)
+     end do
+  end do
+  ky = y_base + int(nz - 1, i_llong) * step
+  sb = sbe(nz)
+  !DIR$ IVDEP
+  do l = 1, tlen
+     u2(l)       = real(cbck(l,3,nz), r_kind) * buf(l,nz)
+     y_out(ky+l) = sb * (real(cbck(l,4,nz), r_kind) * u2(l))
+  end do
+  ky = ky - step
+  sb = sbe(nz-1)
+  !DIR$ IVDEP
+  do l = 1, tlen
+     u1(l)       = buf(l,nz-1) - real(cbck(l,1,nz-1), r_kind) * u2(l)
+     u1(l)       = real(cbck(l,3,nz-1), r_kind) * u1(l)
+     y_out(ky+l) = sb * (real(cbck(l,4,nz-1), r_kind) * u1(l))
+  end do
+  do k = nz - 2, 1, -1
+     ky = ky - step
+     sb = sbe(k)
+     !DIR$ IVDEP
+     do l = 1, tlen
+        u0(l)       = buf(l,k) - real(cbck(l,1,k), r_kind) * u1(l)
+        u0(l)       = u0(l) - real(cbck(l,2,k), r_kind) * u2(l)
+        u0(l)       = real(cbck(l,3,k), r_kind) * u0(l)
+        y_out(ky+l) = sb * (real(cbck(l,4,k), r_kind) * u0(l))
+        u2(l)       = u1(l)
+        u1(l)       = u0(l)
+     end do
+  end do
+end subroutine rfz_p3_tileN_
+
+subroutine bkgcov_a_en_fused_(a_in, a_out)
+  use m_kinds, only: i_llong
+  use gridmod, only: regional
+  use hybrid_ensemble_parameters, only: n_ens, grd_ens, grd_loc, sqrt_beta_e
+  use general_sub2grid_mod, only: general_sub2grid_get_sendbuf_1d_r8, &
+                                  general_sub2grid_from_sendbuf_r8, &
+                                  general_grid2sub
+  use gsi_bundlemod, only: gsi_bundle, gsi_bundlegetpointer
+  implicit none
+
+  type(gsi_bundle), intent(in)    :: a_in(n_ens)
+  type(gsi_bundle), intent(inout) :: a_out(n_ens)
+
+  type :: r8_vec_ptr_
+     real(r_kind), pointer, contiguous :: p(:) => null()
+  end type r8_vec_ptr_
+
+  integer(i_kind)  :: m, it, tlen, nxy, nxy_int, nz, ip_in, ip_out, istat
+  integer(i_kind)  :: src_off, dst_off, off, iadvance, iback
+  integer(i_kind)  :: in_off(max(1,n_ens)), out_off(max(1,n_ens))
+  integer(i_llong) :: x_base, y_base, mem_stride, mem_stride_int
+  real(r_double), pointer, contiguous :: sub0_1d(:) => null()
+  real(r_kind),   pointer, contiguous :: x_p(:), y_p(:)
+  type(r8_vec_ptr_) :: in_val(max(1,n_ens)), out_val(max(1,n_ens))
+  real(r_kind), allocatable :: buf(:,:)
+
+  if (n_ens <= 0) return
+
+  call gsi_bundlegetpointer(a_in(1),  'a_en', ip_in,  istat)
+  if (istat /= 0) then
+     write(6,*)'bkgcov_a_en_fused_: trouble getting input pointer to ensemble CV'
+     call stop2(999)
+  end if
+  call gsi_bundlegetpointer(a_out(1), 'a_en', ip_out, istat)
+  if (istat /= 0) then
+     write(6,*)'bkgcov_a_en_fused_: trouble getting output pointer to ensemble CV'
+     call stop2(999)
+  end if
+
+  if (.not. c_associated(c_a_en_work_persist)) call init_grd_loc_persist_ws_()
+  if (.not. rfz_packed_valid) call build_rfz_packed_tables_()
+
+  nxy            = grd_ens%latlon11
+  nxy_int        = grd_loc%lat1 * grd_loc%lon1
+  nz             = grd_ens%nsig
+  mem_stride     = int(nxy, i_llong) * int(nz, i_llong)
+  mem_stride_int = int(nxy_int, i_llong) * int(nz, i_llong)
+
+  call general_sub2grid_get_sendbuf_1d_r8(grd_loc, sub0_1d)
+
+  ! Safety guard: fall back to original path if grid/kind assumptions ever differ
+  if (r_kind /= r_double .or. .not. associated(sub0_1d) .or. &
+      grd_loc%inner_vars /= 1 .or. .not. rfz_packed_valid .or. &
+      grd_loc%lat2 /= grd_ens%lat2 .or. grd_loc%lon2 /= grd_ens%lon2 .or. &
+      grd_loc%lat1 /= grd_ens%lat2 - 2 .or. grd_loc%lon1 /= grd_ens%lon2 - 2 .or. &
+      grd_loc%nsig /= nz .or. grd_loc%num_fields /= n_ens * nz .or. &
+      a_in(1)%ndim /= nxy * nz .or. a_out(1)%ndim /= nxy * nz) then
+!$omp parallel do schedule(static) private(m)
+     do m = 1, n_ens
+        a_out(m)%r3(ip_out)%q = a_in(m)%r3(ip_in)%q
+     end do
+     call sqrt_beta_e_mult(a_out)
+     call bkgcov_a_en_new_factorization(a_out)
+     call sqrt_beta_e_mult(a_out)
+     return
+  end if
+
+#ifndef _REAL4_
+  do m = 1, n_ens
+     in_val(m)%p  => a_in(m)%values
+     out_val(m)%p => a_out(m)%values
+     in_off(m)    =  a_in(m)%ival3(ip_in) - 1
+     out_off(m)   =  a_out(m)%ival3(ip_out) - 1
+  end do
+
+  ! PHASE 1: Fused sqrt_beta_e + forward rf_z (interior only) -> directly into sub_vars0_r8
+!$omp parallel default(none) &
+!$omp shared(rfz_ntiles_int,rfz_int_len,rfz_int_src,rfz_int_dst,rfz_p1_fwd,rfz_p1_bck, &
+!$omp        in_val,in_off,sub0_1d,sqrt_beta_e,n_ens,nxy,nxy_int,nz,mem_stride_int) &
+!$omp private(it,tlen,src_off,dst_off,m,x_p,x_base,y_base,buf)
+  allocate(buf(RFZ_IBLK, nz))
+!$omp do schedule(static)
+  do it = 1, rfz_ntiles_int
+     tlen    = rfz_int_len(it)
+     src_off = rfz_int_src(it)
+     dst_off = rfz_int_dst(it)
+     if (tlen == RFZ_IBLK) then
+        do m = 1, n_ens
+           x_p    => in_val(m)%p
+           x_base =  int(in_off(m), i_llong) + int(src_off, i_llong)
+           y_base =  int(m - 1, i_llong) * mem_stride_int + int(dst_off, i_llong)
+           call rfz_p1_tile16_(nz, x_p, x_base, nxy, sub0_1d, y_base, nxy_int, &
+                               sqrt_beta_e, rfz_p1_fwd(1,1,1,it), rfz_p1_bck(1,1,1,it), buf)
+        end do
+     else
+        do m = 1, n_ens
+           x_p    => in_val(m)%p
+           x_base =  int(in_off(m), i_llong) + int(src_off, i_llong)
+           y_base =  int(m - 1, i_llong) * mem_stride_int + int(dst_off, i_llong)
+           call rfz_p1_tileN_(tlen, nz, x_p, x_base, nxy, sub0_1d, y_base, nxy_int, &
+                              sqrt_beta_e, rfz_p1_fwd(1,1,1,it), rfz_p1_bck(1,1,1,it), buf)
+        end do
+     end if
+  end do
+!$omp end do
+  deallocate(buf)
+!$omp end parallel
+
+  ! Zero-copy sub2grid directly from pre-filled sub_vars0_r8 (skips halo-strip copy)
+  call general_sub2grid_from_sendbuf_r8(grd_loc, hwork_persist)
+
+  ! PHASE 2: Horizontal smoother
+  if (regional) then
+     iadvance=1 ; iback=2
+     call new_factorization_rf_x(hwork_persist,iadvance,iback,grd_loc%kend_loc+1-grd_loc%kbegin_loc)
+     call new_factorization_rf_y(hwork_persist,iadvance,iback,grd_loc%kend_loc+1-grd_loc%kbegin_loc)
+     iadvance=2 ; iback=1
+     call new_factorization_rf_y(hwork_persist,iadvance,iback,grd_loc%kend_loc+1-grd_loc%kbegin_loc)
+     call new_factorization_rf_x(hwork_persist,iadvance,iback,grd_loc%kend_loc+1-grd_loc%kbegin_loc)
+  else
+     call sf_xy(hwork_persist,grd_loc%kbegin_loc,grd_loc%kend_loc)
+  end if
+
+  ! Zero-copy grid2sub directly into a_en_work_4d
+  call general_grid2sub(grd_loc, hwork_persist, a_en_work_4d)
+
+  ! PHASE 3: Fused adjoint rf_z + sqrt_beta_e from a_en_work_1d -> grady (a_out)
+!$omp parallel default(none) &
+!$omp shared(rfz_ntiles_all,rfz_all_len,rfz_all_off,rfz_p3_fwd,rfz_p3_bck, &
+!$omp        a_en_work_1d,out_val,out_off,sqrt_beta_e,n_ens,nxy,nz,mem_stride) &
+!$omp private(it,tlen,off,m,y_p,x_base,y_base,buf)
+  allocate(buf(RFZ_IBLK, nz))
+!$omp do schedule(static)
+  do it = 1, rfz_ntiles_all
+     tlen = rfz_all_len(it)
+     off  = rfz_all_off(it)
+     if (tlen == RFZ_IBLK) then
+        do m = 1, n_ens
+           y_p    => out_val(m)%p
+           x_base =  int(m - 1, i_llong) * mem_stride + int(off, i_llong)
+           y_base =  int(out_off(m), i_llong) + int(off, i_llong)
+           call rfz_p3_tile16_(nz, a_en_work_1d, x_base, y_p, y_base, nxy, &
+                               sqrt_beta_e, rfz_p3_fwd(1,1,1,it), rfz_p3_bck(1,1,1,it), buf)
+        end do
+     else
+        do m = 1, n_ens
+           y_p    => out_val(m)%p
+           x_base =  int(m - 1, i_llong) * mem_stride + int(off, i_llong)
+           y_base =  int(out_off(m), i_llong) + int(off, i_llong)
+           call rfz_p3_tileN_(tlen, nz, a_en_work_1d, x_base, y_p, y_base, nxy, &
+                              sqrt_beta_e, rfz_p3_fwd(1,1,1,it), rfz_p3_bck(1,1,1,it), buf)
+        end do
+     end if
+  end do
+!$omp end do
+  deallocate(buf)
+!$omp end parallel
+#endif
+end subroutine bkgcov_a_en_fused_
 
 end module hybrid_ensemble_isotropic

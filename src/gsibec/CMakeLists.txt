@@ -12,11 +12,21 @@ ecbuild_add_library( TARGET ${PROJECT_NAME}
                      INSTALL_HEADERS LISTED
                      LINKER_LANGUAGE ${${PROJECT_NAME}_LINKER_LANGUAGE})
 
+set_source_files_properties( gsi/gsi_persist_comm.c PROPERTIES
+                             COMPILE_OPTIONS "-O3;-std=gnu99" )
+if( TARGET OpenMP::OpenMP_Fortran )
+  target_link_libraries( ${PROJECT_NAME} PUBLIC OpenMP::OpenMP_Fortran )
+endif()
+if( TARGET OpenMP::OpenMP_C )
+  target_link_libraries( ${PROJECT_NAME} PRIVATE OpenMP::OpenMP_C )
+endif()
+
 #if(OPENMP)
 #  target_link_libraries( ${PROJECT_NAME} PUBLIC OpenMP::OpenMP_Fortran )
 #endif()
 target_link_libraries( ${PROJECT_NAME} PUBLIC NetCDF::NetCDF_Fortran )
 target_link_libraries( ${PROJECT_NAME} PUBLIC MPI::MPI_Fortran )
+target_link_libraries( ${PROJECT_NAME} PRIVATE MPI::MPI_C )
 target_link_libraries( ${PROJECT_NAME} PUBLIC ${LAPACK_LIBRARIES} )
 
 # NCEP spectral library
