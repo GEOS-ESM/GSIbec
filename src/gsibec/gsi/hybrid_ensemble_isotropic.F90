@@ -1749,6 +1749,7 @@ end subroutine normal_new_factorization_rf_y
 
   end subroutine destroy_ensemble
 
+#ifdef USE_ORIG
   subroutine ensemble_forward_model(cvec,a_en,ibin)
 !$$$  subprogram documentation block
 !                .      .    .                                       .
@@ -1827,7 +1828,8 @@ end subroutine normal_new_factorization_rf_y
  
     ipx=1
 
-!$omp parallel do schedule(dynamic,1) private(j,n,ic3,k,i,ipic)
+!$omp parallel do schedule(dynamic,1), default(none), private(j,n,ic3,k,i,ipic), &
+!$omp shared(km,nc3d,ipc3d,jm,im,cvec,n_ens,a_en,ipx,en_perts,ibin)
     do k=1,km
        do ic3=1,nc3d
           ipic=ipc3d(ic3)
@@ -1847,7 +1849,8 @@ end subroutine normal_new_factorization_rf_y
        enddo
     enddo
 
-!$omp parallel do schedule(dynamic,1) private(j,n,k,i,ic2,ipic)
+!$omp parallel do schedule(dynamic,1), default(none), private(j,n,k,i,ic2,ipic,km_tmp), &
+!$omp shared(nc2d,ipc2d,jm,im,cvec,cvars2d,pwgtflg,km,n_ens,a_en,ipx,en_perts,ibin,pwgt)
     do ic2=1,nc2d
        ipic=ipc2d(ic2)
        do j=1,jm
@@ -1894,6 +1897,7 @@ end subroutine normal_new_factorization_rf_y
     return
 
   end subroutine ensemble_forward_model
+#endif
 
   subroutine ensemble_forward_model_dual_res(cvec,a_en,ibin)
 !$$$  subprogram documentation block
@@ -1987,7 +1991,9 @@ end subroutine normal_new_factorization_rf_y
     im=work_ens%grid%im
     jm=work_ens%grid%jm
     km=work_ens%grid%km
-!$omp parallel do schedule(dynamic,1) private(j,n,ic3,k,i,ipic)
+
+!$omp parallel do schedule(dynamic,1), default(none), private(j,n,ic3,k,i,ipic), &
+!$omp shared(km,nc3d,ipc3d,jm,im,work_ens,n_ens,a_en,ipx,en_perts,ibin)
     do k=1,km
        do ic3=1,nc3d
           ipic=ipc3d(ic3)
@@ -2006,7 +2012,8 @@ end subroutine normal_new_factorization_rf_y
           enddo
        enddo
     enddo
-!$omp parallel do schedule(dynamic,1) private(j,n,k,i,ic2,ipic)
+!$omp parallel do schedule(dynamic,1), default(none), private(j,n,k,i,ic2,ipic,km_tmp), &
+!$omp shared(nc2d,ipc2d,jm,im,work_ens,cvars2d,pwgtflg,km,n_ens,a_en,ipx,en_perts,ibin,pwgt)
     do ic2=1,nc2d
        ipic=ipc2d(ic2)
        do j=1,jm
@@ -2072,6 +2079,7 @@ end subroutine normal_new_factorization_rf_y
 
   end subroutine ensemble_forward_model_dual_res
 
+#ifdef USE_ORIG
   subroutine ensemble_forward_model_ad(cvec,a_en,ibin)
 !$$$  subprogram documentation block
 !                .      .    .                                       .
@@ -2125,6 +2133,7 @@ end subroutine normal_new_factorization_rf_y
     im=cvec%grid%im
     jm=cvec%grid%jm
     km=cvec%grid%km
+
 !   Check resolution consistency between static and ensemble components
     nogood=im/=a_en(1)%grid%im.or.jm/=a_en(1)%grid%jm.or.km/=a_en(1)%grid%km
     if (nogood) then
@@ -2147,7 +2156,8 @@ end subroutine normal_new_factorization_rf_y
     endif
 
     ipx=1
-!$omp parallel do schedule(dynamic,1) private(j,n,ic3,k,i,ic2,ipic)
+!$omp parallel do schedule(dynamic,1), default(none), private(j,n,k,i,ic2,ipic,km_tmp), &
+!$omp shared(n_ens,nc3d,ipc3d,km,jm,im,a_en,cvec,en_perts,ibin,nc2d,ipc2d,cvars2d,pwgtflg,ipx,pwgt)
     do n=1,n_ens
        do ic3=1,nc3d
           ipic=ipc3d(ic3)
@@ -2196,6 +2206,828 @@ end subroutine normal_new_factorization_rf_y
     enddo ! enddo n_ens
     return
   end subroutine ensemble_forward_model_ad
+#else
+pure subroutine efm_scale_1d_(m, alpha, x, ox)
+    implicit none
+    !DIR$ ATTRIBUTES FORCEINLINE :: efm_scale_1d_
+    integer(i_kind), intent(in)    :: m, ox
+    real(r_kind),    intent(in)    :: alpha
+    real(r_kind),    intent(inout) :: x(*)
+    integer(i_kind) :: i
+    !DIR$ IVDEP
+    do i = 0, m - 1
+       x(ox + i) = alpha * x(ox + i)
+    enddo
+  end subroutine efm_scale_1d_
+
+  pure subroutine efm_fwd_init4_(m, a, oa, c, oc1, oc2, oc3, oc4, e, oe1, oe2, oe3, oe4)
+    implicit none
+    !DIR$ ATTRIBUTES FORCEINLINE :: efm_fwd_init4_
+    integer(i_kind), intent(in)    :: m, oa, oc1, oc2, oc3, oc4, oe1, oe2, oe3, oe4
+    real(r_kind),    intent(in)    :: a(*)
+    real(r_kind),    intent(inout) :: c(*)
+    real(r_single),  intent(in)    :: e(*)
+    integer(i_kind) :: i
+    real(r_kind)    :: av
+    !DIR$ IVDEP
+    do i = 0, m - 1
+       av         = a(oa + i)
+       c(oc1 + i) = av * real(e(oe1 + i), r_kind)
+       c(oc2 + i) = av * real(e(oe2 + i), r_kind)
+       c(oc3 + i) = av * real(e(oe3 + i), r_kind)
+       c(oc4 + i) = av * real(e(oe4 + i), r_kind)
+    enddo
+  end subroutine efm_fwd_init4_
+
+  pure subroutine efm_fwd_acc4_(m, a, oa, c, oc1, oc2, oc3, oc4, e, oe1, oe2, oe3, oe4)
+    implicit none
+    !DIR$ ATTRIBUTES FORCEINLINE :: efm_fwd_acc4_
+    integer(i_kind), intent(in)    :: m, oa, oc1, oc2, oc3, oc4, oe1, oe2, oe3, oe4
+    real(r_kind),    intent(in)    :: a(*)
+    real(r_kind),    intent(inout) :: c(*)
+    real(r_single),  intent(in)    :: e(*)
+    integer(i_kind) :: i
+    real(r_kind)    :: av
+    !DIR$ IVDEP
+    do i = 0, m - 1
+       av         = a(oa + i)
+       c(oc1 + i) = c(oc1 + i) + av * real(e(oe1 + i), r_kind)
+       c(oc2 + i) = c(oc2 + i) + av * real(e(oe2 + i), r_kind)
+       c(oc3 + i) = c(oc3 + i) + av * real(e(oe3 + i), r_kind)
+       c(oc4 + i) = c(oc4 + i) + av * real(e(oe4 + i), r_kind)
+    enddo
+  end subroutine efm_fwd_acc4_
+
+  pure subroutine efm_fwd_init1_(m, a, oa, c, oc1, e, oe1)
+    implicit none
+    !DIR$ ATTRIBUTES FORCEINLINE :: efm_fwd_init1_
+    integer(i_kind), intent(in)    :: m, oa, oc1, oe1
+    real(r_kind),    intent(in)    :: a(*)
+    real(r_kind),    intent(inout) :: c(*)
+    real(r_single),  intent(in)    :: e(*)
+    integer(i_kind) :: i
+    !DIR$ IVDEP
+    do i = 0, m - 1
+       c(oc1 + i) = a(oa + i) * real(e(oe1 + i), r_kind)
+    enddo
+  end subroutine efm_fwd_init1_
+
+  pure subroutine efm_fwd_acc1_(m, a, oa, c, oc1, e, oe1)
+    implicit none
+    !DIR$ ATTRIBUTES FORCEINLINE :: efm_fwd_acc1_
+    integer(i_kind), intent(in)    :: m, oa, oc1, oe1
+    real(r_kind),    intent(in)    :: a(*)
+    real(r_kind),    intent(inout) :: c(*)
+    real(r_single),  intent(in)    :: e(*)
+    integer(i_kind) :: i
+    !DIR$ IVDEP
+    do i = 0, m - 1
+       c(oc1 + i) = c(oc1 + i) + a(oa + i) * real(e(oe1 + i), r_kind)
+    enddo
+  end subroutine efm_fwd_acc1_
+
+  pure subroutine efm_fwd_init_m4_v2_(nt, m, a1, a2, a3, a4, oa0, ct1, ct2, &
+                                      e1, e2, e3, e4, oe1_0, oe2_0)
+    implicit none
+    !DIR$ ATTRIBUTES FORCEINLINE :: efm_fwd_init_m4_v2_
+    integer(i_kind), intent(in)    :: nt, m, oa0, oe1_0, oe2_0
+    real(r_kind),    intent(in)    :: a1(*), a2(*), a3(*), a4(*)
+    real(r_kind),    intent(inout) :: ct1(nt), ct2(nt)
+    real(r_single),  intent(in)    :: e1(*), e2(*), e3(*), e4(*)
+    integer(i_kind) :: i
+    real(r_kind)    :: av1, av2, av3, av4, s1, s2
+    !DIR$ IVDEP
+    do i = 1, m
+       av1    = a1(oa0 + i)
+       av2    = a2(oa0 + i)
+       av3    = a3(oa0 + i)
+       av4    = a4(oa0 + i)
+       s1     = av1 * real(e1(oe1_0 + i), r_kind) + av2 * real(e2(oe1_0 + i), r_kind)
+       s1     = s1  + av3 * real(e3(oe1_0 + i), r_kind)
+       ct1(i) = s1  + av4 * real(e4(oe1_0 + i), r_kind)
+       s2     = av1 * real(e1(oe2_0 + i), r_kind) + av2 * real(e2(oe2_0 + i), r_kind)
+       s2     = s2  + av3 * real(e3(oe2_0 + i), r_kind)
+       ct2(i) = s2  + av4 * real(e4(oe2_0 + i), r_kind)
+    enddo
+  end subroutine efm_fwd_init_m4_v2_
+
+  pure subroutine efm_fwd_acc_m4_v2_(nt, m, a1, a2, a3, a4, oa0, ct1, ct2, &
+                                     e1, e2, e3, e4, oe1_0, oe2_0)
+    implicit none
+    !DIR$ ATTRIBUTES FORCEINLINE :: efm_fwd_acc_m4_v2_
+    integer(i_kind), intent(in)    :: nt, m, oa0, oe1_0, oe2_0
+    real(r_kind),    intent(in)    :: a1(*), a2(*), a3(*), a4(*)
+    real(r_kind),    intent(inout) :: ct1(nt), ct2(nt)
+    real(r_single),  intent(in)    :: e1(*), e2(*), e3(*), e4(*)
+    integer(i_kind) :: i
+    real(r_kind)    :: av1, av2, av3, av4, s1, s2
+    !DIR$ IVDEP
+    do i = 1, m
+       av1    = a1(oa0 + i)
+       av2    = a2(oa0 + i)
+       av3    = a3(oa0 + i)
+       av4    = a4(oa0 + i)
+       s1     = ct1(i) + av1 * real(e1(oe1_0 + i), r_kind)
+       s1     = s1     + av2 * real(e2(oe1_0 + i), r_kind)
+       s1     = s1     + av3 * real(e3(oe1_0 + i), r_kind)
+       ct1(i) = s1     + av4 * real(e4(oe1_0 + i), r_kind)
+       s2     = ct2(i) + av1 * real(e1(oe2_0 + i), r_kind)
+       s2     = s2     + av2 * real(e2(oe2_0 + i), r_kind)
+       s2     = s2     + av3 * real(e3(oe2_0 + i), r_kind)
+       ct2(i) = s2     + av4 * real(e4(oe2_0 + i), r_kind)
+    enddo
+  end subroutine efm_fwd_acc_m4_v2_
+
+  pure subroutine efm_fwd_ps_(m, init_flag, c, oc_ps, a, oa, e, oe_ps, pw, opw)
+    implicit none
+    !DIR$ ATTRIBUTES FORCEINLINE :: efm_fwd_ps_
+    integer(i_kind), intent(in)    :: m, oc_ps, oa, oe_ps, opw
+    logical,         intent(in)    :: init_flag
+    real(r_kind),    intent(inout) :: c(*)
+    real(r_kind),    intent(in)    :: a(*), pw(*)
+    real(r_single),  intent(in)    :: e(*)
+    integer(i_kind) :: i
+    if (init_flag) then
+       !DIR$ IVDEP
+       do i = 0, m - 1
+          c(oc_ps + i) = a(oa + i) * real(e(oe_ps + i), r_kind) * pw(opw + i)
+       enddo
+    else
+       !DIR$ IVDEP
+       do i = 0, m - 1
+          c(oc_ps + i) = c(oc_ps + i) + a(oa + i) * real(e(oe_ps + i), r_kind) * pw(opw + i)
+       enddo
+    endif
+  end subroutine efm_fwd_ps_
+
+  pure subroutine efm_ad_acc4_(m, a, oa, c, oc1, oc2, oc3, oc4, e, oe1, oe2, oe3, oe4)
+    implicit none
+    !DIR$ ATTRIBUTES FORCEINLINE :: efm_ad_acc4_
+    integer(i_kind), intent(in)    :: m, oa, oc1, oc2, oc3, oc4, oe1, oe2, oe3, oe4
+    real(r_kind),    intent(inout) :: a(*)
+    real(r_kind),    intent(in)    :: c(*)
+    real(r_single),  intent(in)    :: e(*)
+    integer(i_kind) :: i
+    !DIR$ IVDEP
+    do i = 0, m - 1
+       a(oa + i) = a(oa + i) &
+                 + ( (c(oc1 + i) * real(e(oe1 + i), r_kind) + c(oc2 + i) * real(e(oe2 + i), r_kind)) &
+                   + (c(oc3 + i) * real(e(oe3 + i), r_kind) + c(oc4 + i) * real(e(oe4 + i), r_kind)) )
+    enddo
+  end subroutine efm_ad_acc4_
+
+  pure subroutine efm_ad_acc2_(m, a, oa, c, oc1, oc2, e, oe1, oe2)
+    implicit none
+    !DIR$ ATTRIBUTES FORCEINLINE :: efm_ad_acc2_
+    integer(i_kind), intent(in)    :: m, oa, oc1, oc2, oe1, oe2
+    real(r_kind),    intent(inout) :: a(*)
+    real(r_kind),    intent(in)    :: c(*)
+    real(r_single),  intent(in)    :: e(*)
+    integer(i_kind) :: i
+    !DIR$ IVDEP
+    do i = 0, m - 1
+       a(oa + i) = a(oa + i) &
+                 + (c(oc1 + i) * real(e(oe1 + i), r_kind) + c(oc2 + i) * real(e(oe2 + i), r_kind))
+    enddo
+  end subroutine efm_ad_acc2_
+
+  pure subroutine efm_ad_tile_nc10_m2_(nt, m, init_z, a1, a2, oa0, ct, e1, e2, &
+                                       oe1, oe2, oe3, oe4, oe5, oe6, oe7, oe8, oe9, oe10)
+    implicit none
+    !DIR$ ATTRIBUTES FORCEINLINE :: efm_ad_tile_nc10_m2_
+    integer(i_kind), intent(in)    :: nt, m, oa0
+    logical,         intent(in)    :: init_z
+    integer(i_kind), intent(in)    :: oe1, oe2, oe3, oe4, oe5, oe6, oe7, oe8, oe9, oe10
+    real(r_kind),    intent(inout) :: a1(*), a2(*)
+    real(r_kind),    intent(in)    :: ct(nt, 10)
+    real(r_single),  intent(in)    :: e1(*), e2(*)
+    integer(i_kind) :: i
+    real(r_kind)    :: c1, c2, c3, c4, acc1, acc2, s1, s2
+
+    if (init_z) then
+       !DIR$ IVDEP
+       do i = 1, m
+          c1   = ct(i,1) ; c2 = ct(i,2) ; c3 = ct(i,3) ; c4 = ct(i,4)
+          s1   = (c1 * real(e1(oe1 + i), r_kind) + c2 * real(e1(oe2 + i), r_kind)) &
+               + (c3 * real(e1(oe3 + i), r_kind) + c4 * real(e1(oe4 + i), r_kind))
+          s2   = (c1 * real(e2(oe1 + i), r_kind) + c2 * real(e2(oe2 + i), r_kind)) &
+               + (c3 * real(e2(oe3 + i), r_kind) + c4 * real(e2(oe4 + i), r_kind))
+          acc1 = 0.0_r_kind + s1
+          acc2 = 0.0_r_kind + s2
+
+          c1   = ct(i,5) ; c2 = ct(i,6) ; c3 = ct(i,7) ; c4 = ct(i,8)
+          s1   = (c1 * real(e1(oe5 + i), r_kind) + c2 * real(e1(oe6 + i), r_kind)) &
+               + (c3 * real(e1(oe7 + i), r_kind) + c4 * real(e1(oe8 + i), r_kind))
+          s2   = (c1 * real(e2(oe5 + i), r_kind) + c2 * real(e2(oe6 + i), r_kind)) &
+               + (c3 * real(e2(oe7 + i), r_kind) + c4 * real(e2(oe8 + i), r_kind))
+          acc1 = acc1 + s1
+          acc2 = acc2 + s2
+
+          c1   = ct(i,9) ; c2 = ct(i,10)
+          s1   = c1 * real(e1(oe9 + i), r_kind) + c2 * real(e1(oe10 + i), r_kind)
+          s2   = c1 * real(e2(oe9 + i), r_kind) + c2 * real(e2(oe10 + i), r_kind)
+          a1(oa0 + i) = acc1 + s1
+          a2(oa0 + i) = acc2 + s2
+       enddo
+    else
+       !DIR$ IVDEP
+       do i = 1, m
+          c1   = ct(i,1) ; c2 = ct(i,2) ; c3 = ct(i,3) ; c4 = ct(i,4)
+          s1   = (c1 * real(e1(oe1 + i), r_kind) + c2 * real(e1(oe2 + i), r_kind)) &
+               + (c3 * real(e1(oe3 + i), r_kind) + c4 * real(e1(oe4 + i), r_kind))
+          s2   = (c1 * real(e2(oe1 + i), r_kind) + c2 * real(e2(oe2 + i), r_kind)) &
+               + (c3 * real(e2(oe3 + i), r_kind) + c4 * real(e2(oe4 + i), r_kind))
+          acc1 = a1(oa0 + i) + s1
+          acc2 = a2(oa0 + i) + s2
+
+          c1   = ct(i,5) ; c2 = ct(i,6) ; c3 = ct(i,7) ; c4 = ct(i,8)
+          s1   = (c1 * real(e1(oe5 + i), r_kind) + c2 * real(e1(oe6 + i), r_kind)) &
+               + (c3 * real(e1(oe7 + i), r_kind) + c4 * real(e1(oe8 + i), r_kind))
+          s2   = (c1 * real(e2(oe5 + i), r_kind) + c2 * real(e2(oe6 + i), r_kind)) &
+               + (c3 * real(e2(oe7 + i), r_kind) + c4 * real(e2(oe8 + i), r_kind))
+          acc1 = acc1 + s1
+          acc2 = acc2 + s2
+
+          c1   = ct(i,9) ; c2 = ct(i,10)
+          s1   = c1 * real(e1(oe9 + i), r_kind) + c2 * real(e1(oe10 + i), r_kind)
+          s2   = c1 * real(e2(oe9 + i), r_kind) + c2 * real(e2(oe10 + i), r_kind)
+          a1(oa0 + i) = acc1 + s1
+          a2(oa0 + i) = acc2 + s2
+       enddo
+    endif
+  end subroutine efm_ad_tile_nc10_m2_
+
+  pure subroutine efm_ad_tile_nc10_m1_(nt, m, init_z, a1, oa0, ct, e1, &
+                                       oe1, oe2, oe3, oe4, oe5, oe6, oe7, oe8, oe9, oe10)
+    implicit none
+    !DIR$ ATTRIBUTES FORCEINLINE :: efm_ad_tile_nc10_m1_
+    integer(i_kind), intent(in)    :: nt, m, oa0
+    logical,         intent(in)    :: init_z
+    integer(i_kind), intent(in)    :: oe1, oe2, oe3, oe4, oe5, oe6, oe7, oe8, oe9, oe10
+    real(r_kind),    intent(inout) :: a1(*)
+    real(r_kind),    intent(in)    :: ct(nt, 10)
+    real(r_single),  intent(in)    :: e1(*)
+    integer(i_kind) :: i
+    real(r_kind)    :: s14, s58, s910, acc1
+
+    if (init_z) then
+       !DIR$ IVDEP
+       do i = 1, m
+          s14  = (ct(i,1) * real(e1(oe1 + i), r_kind) + ct(i,2) * real(e1(oe2 + i), r_kind)) &
+               + (ct(i,3) * real(e1(oe3 + i), r_kind) + ct(i,4) * real(e1(oe4 + i), r_kind))
+          s58  = (ct(i,5) * real(e1(oe5 + i), r_kind) + ct(i,6) * real(e1(oe6 + i), r_kind)) &
+               + (ct(i,7) * real(e1(oe7 + i), r_kind) + ct(i,8) * real(e1(oe8 + i), r_kind))
+          s910 = ct(i,9)  * real(e1(oe9 + i), r_kind) + ct(i,10)* real(e1(oe10+ i), r_kind)
+          acc1 = ((0.0_r_kind + s14) + s58) + s910
+          a1(oa0 + i) = acc1
+       enddo
+    else
+       !DIR$ IVDEP
+       do i = 1, m
+          s14  = (ct(i,1) * real(e1(oe1 + i), r_kind) + ct(i,2) * real(e1(oe2 + i), r_kind)) &
+               + (ct(i,3) * real(e1(oe3 + i), r_kind) + ct(i,4) * real(e1(oe4 + i), r_kind))
+          s58  = (ct(i,5) * real(e1(oe5 + i), r_kind) + ct(i,6) * real(e1(oe6 + i), r_kind)) &
+               + (ct(i,7) * real(e1(oe7 + i), r_kind) + ct(i,8) * real(e1(oe8 + i), r_kind))
+          s910 = ct(i,9)  * real(e1(oe9 + i), r_kind) + ct(i,10)* real(e1(oe10+ i), r_kind)
+          acc1 = ((a1(oa0 + i) + s14) + s58) + s910
+          a1(oa0 + i) = acc1
+       enddo
+    endif
+  end subroutine efm_ad_tile_nc10_m1_
+
+  pure subroutine efm_ad_ps_sst_(m, do_sst, a, oa, c, oc_ps, oc_sst, e, oe_ps, oe_sst, pw, opw)
+    implicit none
+    !DIR$ ATTRIBUTES FORCEINLINE :: efm_ad_ps_sst_
+    integer(i_kind), intent(in)    :: m, oa, oc_ps, oc_sst, oe_ps, oe_sst, opw
+    logical,         intent(in)    :: do_sst
+    real(r_kind),    intent(inout) :: a(*)
+    real(r_kind),    intent(in)    :: c(*), pw(*)
+    real(r_single),  intent(in)    :: e(*)
+    integer(i_kind) :: i
+    if (do_sst) then
+       !DIR$ IVDEP
+       do i = 0, m - 1
+          a(oa + i) = a(oa + i) &
+                    + c(oc_ps  + i) * real(e(oe_ps  + i), r_kind) * pw(opw + i) &
+                    + c(oc_sst + i) * real(e(oe_sst + i), r_kind)
+       enddo
+    else
+       !DIR$ IVDEP
+       do i = 0, m - 1
+          a(oa + i) = a(oa + i) &
+                    + c(oc_ps + i) * real(e(oe_ps + i), r_kind) * pw(opw + i)
+       enddo
+    endif
+  end subroutine efm_ad_ps_sst_
+
+  subroutine ensemble_forward_model(cvec,a_en,ibin)
+    use hybrid_ensemble_parameters, only: n_ens,pwgtflg,pwgt
+    use hybrid_ensemble_parameters, only: en_perts
+    use constants, only: zero
+
+    implicit none
+    type(gsi_bundle),intent(inout) :: cvec
+    type(gsi_bundle),intent(in)    :: a_en(n_ens)
+    integer,intent(in)             :: ibin
+
+    type :: r8_vec_ptr_
+       real(r_kind), pointer, contiguous :: p(:) => null()
+    end type r8_vec_ptr_
+    type :: r4_vec_ptr_
+       real(r_single), pointer, contiguous :: p(:) => null()
+    end type r4_vec_ptr_
+
+    character(len=*),parameter :: myname_=trim(myname)//'*ensemble_forward_model'
+    integer(i_kind),parameter  :: EFM_TILE = 128_i_kind
+    logical :: nogood
+    integer(i_kind) :: ij0,tlen,nxy,ntiles,itile,koff,koff0,i
+    integer(i_kind) :: k,n,im,jm,km,ic2,ic3,ipx,km_ps
+    integer(i_kind) :: ipic_ps,ipic_sst
+    integer(i_kind) :: ipc3d(nc3d),ipc2d(nc2d),istatus
+    integer(i_kind) :: c_off3(nc3d),e_off3(nc3d)
+    integer(i_kind) :: c_off_ps,e_off_ps,c_off_sst,e_off_sst,a_off1
+    integer(i_kind) :: oc1,oc2,oc3,oc4,oe1,oe2,oe3,oe4,oa,oa0
+    character(len=32) :: vname2d
+
+    real(r_kind),   pointer, contiguous :: cv_val(:), pw_all(:)
+    real(r_kind),   pointer, contiguous :: a_p1(:), a_p2(:), a_p3(:), a_p4(:)
+    real(r_single), pointer, contiguous :: e_p1(:), e_p2(:), e_p3(:), e_p4(:)
+    type(r8_vec_ptr_) :: ae_val(n_ens)
+    type(r4_vec_ptr_) :: ep_val(n_ens)
+    real(r_kind) :: c_tile(EFM_TILE, 10)
+    !DIR$ ATTRIBUTES ALIGN: 64 :: c_tile
+
+    im=cvec%grid%im
+    jm=cvec%grid%jm
+    km=cvec%grid%km
+
+!   Check resolution consistency between static and ensemble components
+    nogood=im/=a_en(1)%grid%im.or.jm/=a_en(1)%grid%jm.or.km/=a_en(1)%grid%km
+    if (nogood) then
+       write(6,*) myname_,': static&ensemble vectors have inconsistent dims'
+       call stop2(999)
+    endif
+
+    call gsi_bundlegetpointer (cvec,cvars3d,ipc3d,istatus)
+    if(istatus/=0) then
+       write(6,*) myname_,': cannot find 3d pointers'
+       call stop2(999)
+    endif
+    call gsi_bundlegetpointer (cvec,cvars2d,ipc2d,istatus)
+    if(istatus/=0) then
+       write(6,*) myname_,': cannot find 2d pointers'
+       call stop2(999)
+    endif
+
+    if (n_ens <= 0) then
+       do ic3=1,nc3d
+          cvec%r3(ipc3d(ic3))%q = zero
+       enddo
+       do ic2=1,nc2d
+          cvec%r2(ipc2d(ic2))%q = zero
+       enddo
+       return
+    endif
+
+!   Pre-resolve 2D variable indices outside OpenMP
+    ipic_ps  = 0
+    ipic_sst = 0
+    do ic2=1,nc2d
+       vname2d = trim(StrUpCase(cvars2d(ic2)))
+       if (vname2d == 'PS') then
+          ipic_ps = ipc2d(ic2)
+       else if (vname2d == 'SST') then
+          ipic_sst = ipc2d(ic2)
+       else
+          cvec%r2(ipc2d(ic2))%q = zero
+       endif
+    enddo
+    km_ps = merge(km, 1_i_kind, pwgtflg)
+
+    ipx    = 1
+    nxy    = im * jm
+    ntiles = (nxy + EFM_TILE - 1) / EFM_TILE
+
+!   Cache flat 1D base pointers & 0-based field offsets once outside OpenMP
+    cv_val => cvec%values
+    pw_all(1:nxy*km) => pwgt(:,:,:)
+    do n=1,n_ens
+       ae_val(n)%p => a_en(n)%values
+       ep_val(n)%p => en_perts(n,ibin)%valuesr4
+    enddo
+    a_off1 = a_en(1)%ival3(ipx) - 1
+    do ic3=1,nc3d
+       c_off3(ic3) = cvec%ival3(ipc3d(ic3)) - 1
+       e_off3(ic3) = en_perts(1,ibin)%ival3(ipc3d(ic3)) - 1
+    enddo
+    c_off_ps  = 0 ; e_off_ps  = 0
+    c_off_sst = 0 ; e_off_sst = 0
+    if (ipic_ps > 0) then
+       c_off_ps = cvec%ival2(ipic_ps) - 1
+       e_off_ps = en_perts(1,ibin)%ival2(ipic_ps) - 1
+    endif
+    if (ipic_sst > 0) then
+       c_off_sst = cvec%ival2(ipic_sst) - 1
+       e_off_sst = en_perts(1,ibin)%ival2(ipic_sst) - 1
+    endif
+
+!$omp parallel default(none) &
+!$omp shared(cv_val,ae_val,ep_val,pw_all,c_off3,e_off3,a_off1, &
+!$omp        c_off_ps,e_off_ps,c_off_sst,e_off_sst, &
+!$omp        nc3d,n_ens,km,nxy,ntiles,ipic_ps,ipic_sst,km_ps) &
+!$omp private(k,itile,ij0,tlen,koff,koff0,n,ic3,i,oc1,oc2,oc3,oc4, &
+!$omp         oe1,oe2,oe3,oe4,oa,oa0,a_p1,a_p2,a_p3,a_p4,e_p1,e_p2,e_p3,e_p4,c_tile)
+
+    if (nc3d > 0) then
+       if (nc3d == 10 .and. n_ens >= 4) then
+!$omp do collapse(2) schedule(static)
+          do k=1,km
+             do itile=1,ntiles
+                ij0   = (itile - 1) * EFM_TILE + 1
+                tlen  = min(EFM_TILE, nxy - ij0 + 1)
+                koff  = (k - 1) * nxy + ij0
+                koff0 = koff - 1
+                oa0   = a_off1 + koff0
+
+                ! n = 1..4 initializes L1d-resident c_tile (0 loads of cv_val)
+                a_p1 => ae_val(1)%p ; e_p1 => ep_val(1)%p
+                a_p2 => ae_val(2)%p ; e_p2 => ep_val(2)%p
+                a_p3 => ae_val(3)%p ; e_p3 => ep_val(3)%p
+                a_p4 => ae_val(4)%p ; e_p4 => ep_val(4)%p
+                do ic3 = 1, 9, 2
+                   oe1 = e_off3(ic3)   + koff0
+                   oe2 = e_off3(ic3+1) + koff0
+                   call efm_fwd_init_m4_v2_(EFM_TILE, tlen, a_p1, a_p2, a_p3, a_p4, oa0, &
+                        c_tile(1,ic3), c_tile(1,ic3+1), e_p1, e_p2, e_p3, e_p4, oe1, oe2)
+                enddo
+
+                ! n = 5..n_ens accumulates 4 ensemble members per pass in L1d
+                n = 5
+                do while (n + 3 <= n_ens)
+                   a_p1 => ae_val(n)%p   ; e_p1 => ep_val(n)%p
+                   a_p2 => ae_val(n+1)%p ; e_p2 => ep_val(n+1)%p
+                   a_p3 => ae_val(n+2)%p ; e_p3 => ep_val(n+2)%p
+                   a_p4 => ae_val(n+3)%p ; e_p4 => ep_val(n+3)%p
+                   do ic3 = 1, 9, 2
+                      oe1 = e_off3(ic3)   + koff0
+                      oe2 = e_off3(ic3+1) + koff0
+                      call efm_fwd_acc_m4_v2_(EFM_TILE, tlen, a_p1, a_p2, a_p3, a_p4, oa0, &
+                           c_tile(1,ic3), c_tile(1,ic3+1), e_p1, e_p2, e_p3, e_p4, oe1, oe2)
+                   enddo
+                   n = n + 4
+                enddo
+
+                do while (n <= n_ens)
+                   a_p1 => ae_val(n)%p ; e_p1 => ep_val(n)%p
+                   do ic3 = 1, 10
+                      oe1 = e_off3(ic3) + koff0
+                      !DIR$ IVDEP
+                      do i = 1, tlen
+                         c_tile(i, ic3) = c_tile(i, ic3) + a_p1(oa0 + i) * real(e_p1(oe1 + i), r_kind)
+                      enddo
+                   enddo
+                   n = n + 1
+                enddo
+
+                ! Single write pass from L1d c_tile to cv_val
+                do ic3 = 1, 10
+                   oc1 = c_off3(ic3) + koff0
+                   !DIR$ IVDEP
+                   do i = 1, tlen
+                      cv_val(oc1 + i) = c_tile(i, ic3)
+                   enddo
+                enddo
+             enddo
+          enddo
+!$omp end do nowait
+       else
+!$omp do collapse(2) schedule(static)
+          do k=1,km
+             do itile=1,ntiles
+                ij0  = (itile - 1) * EFM_TILE + 1
+                tlen = min(EFM_TILE, nxy - ij0 + 1)
+                koff = (k - 1) * nxy + ij0
+                oa   = a_off1 + koff
+
+                a_p1 => ae_val(1)%p
+                e_p1 => ep_val(1)%p
+                ic3  = 1
+                do while (ic3 + 3 <= nc3d)
+                   oc1 = c_off3(ic3)   + koff ; oe1 = e_off3(ic3)   + koff
+                   oc2 = c_off3(ic3+1) + koff ; oe2 = e_off3(ic3+1) + koff
+                   oc3 = c_off3(ic3+2) + koff ; oe3 = e_off3(ic3+2) + koff
+                   oc4 = c_off3(ic3+3) + koff ; oe4 = e_off3(ic3+3) + koff
+                   call efm_fwd_init4_(tlen, a_p1, oa, &
+                        cv_val, oc1, oc2, oc3, oc4, &
+                        e_p1, oe1, oe2, oe3, oe4)
+                   ic3 = ic3 + 4
+                enddo
+                do while (ic3 <= nc3d)
+                   oc1 = c_off3(ic3) + koff ; oe1 = e_off3(ic3) + koff
+                   call efm_fwd_init1_(tlen, a_p1, oa, cv_val, oc1, e_p1, oe1)
+                   ic3 = ic3 + 1
+                enddo
+
+                do n=2,n_ens
+                   a_p1 => ae_val(n)%p
+                   e_p1 => ep_val(n)%p
+                   ic3  = 1
+                   do while (ic3 + 3 <= nc3d)
+                      oc1 = c_off3(ic3)   + koff ; oe1 = e_off3(ic3)   + koff
+                      oc2 = c_off3(ic3+1) + koff ; oe2 = e_off3(ic3+1) + koff
+                      oc3 = c_off3(ic3+2) + koff ; oe3 = e_off3(ic3+2) + koff
+                      oc4 = c_off3(ic3+3) + koff ; oe4 = e_off3(ic3+3) + koff
+                      call efm_fwd_acc4_(tlen, a_p1, oa, &
+                           cv_val, oc1, oc2, oc3, oc4, &
+                           e_p1, oe1, oe2, oe3, oe4)
+                      ic3 = ic3 + 4
+                   enddo
+                   do while (ic3 <= nc3d)
+                      oc1 = c_off3(ic3) + koff ; oe1 = e_off3(ic3) + koff
+                      call efm_fwd_acc1_(tlen, a_p1, oa, cv_val, oc1, e_p1, oe1)
+                      ic3 = ic3 + 1
+                   enddo
+                enddo
+             enddo
+          enddo
+!$omp end do nowait
+       endif
+    endif
+
+    if (ipic_ps > 0 .or. ipic_sst > 0) then
+!$omp do schedule(static)
+       do itile=1,ntiles
+          ij0  = (itile - 1) * EFM_TILE + 1
+          tlen = min(EFM_TILE, nxy - ij0 + 1)
+
+          if (ipic_ps > 0) then
+             oc1 = c_off_ps + ij0
+             oe1 = e_off_ps + ij0
+             do n=1,n_ens
+                a_p1 => ae_val(n)%p
+                e_p1 => ep_val(n)%p
+                do k=1,km_ps
+                   koff = (k - 1) * nxy + ij0
+                   oa   = a_off1 + koff
+                   call efm_fwd_ps_(tlen, (n == 1 .and. k == 1), cv_val, oc1, &
+                                    a_p1, oa, e_p1, oe1, pw_all, koff)
+                enddo
+             enddo
+          endif
+
+          if (ipic_sst > 0) then
+             oc1  = c_off_sst + ij0
+             oe1  = e_off_sst + ij0
+             oa   = a_off1    + ij0
+             a_p1 => ae_val(1)%p
+             e_p1 => ep_val(1)%p
+             call efm_fwd_init1_(tlen, a_p1, oa, cv_val, oc1, e_p1, oe1)
+             do n=2,n_ens
+                a_p1 => ae_val(n)%p
+                e_p1 => ep_val(n)%p
+                call efm_fwd_acc1_(tlen, a_p1, oa, cv_val, oc1, e_p1, oe1)
+             enddo
+          endif
+       enddo
+!$omp end do nowait
+    endif
+
+!$omp end parallel
+    return
+  end subroutine ensemble_forward_model
+
+
+  subroutine ensemble_forward_model_ad(cvec,a_en,ibin,a_en_is_zero)
+    use hybrid_ensemble_parameters, only: n_ens,pwgtflg,pwgt
+    use hybrid_ensemble_parameters, only: en_perts
+    implicit none
+
+    type(gsi_bundle),intent(inout)        :: cvec
+    type(gsi_bundle),intent(inout)        :: a_en(n_ens)
+    integer,intent(in)                    :: ibin
+    logical,intent(in),optional           :: a_en_is_zero
+
+    type :: r8_vec_ptr_
+       real(r_kind), pointer, contiguous :: p(:) => null()
+    end type r8_vec_ptr_
+    type :: r4_vec_ptr_
+       real(r_single), pointer, contiguous :: p(:) => null()
+    end type r4_vec_ptr_
+
+    character(len=*),parameter :: myname_=trim(myname)//'*ensemble_forward_model_ad'
+    integer(i_kind),parameter  :: EFM_TILE = 128_i_kind
+    logical :: nogood, init_z
+    integer(i_kind) :: ij0,tlen,nxy,ntiles,itile,koff,koff0,i
+    integer(i_kind) :: k,n,im,jm,km,ic2,ic3,ipx,km_ps
+    integer(i_kind) :: ipic_ps,ipic_sst
+    integer(i_kind) :: ipc3d(nc3d),ipc2d(nc2d),istatus
+    integer(i_kind) :: c_off3(nc3d),e_off3(nc3d)
+    integer(i_kind) :: c_off_ps0,e_off_ps0,c_off_sst0,e_off_sst0,a_off1
+    integer(i_kind) :: oc1,oc2,oc3,oc4,oa,oa0
+    integer(i_kind) :: oe1,oe2,oe3,oe4,oe5,oe6,oe7,oe8,oe9,oe10
+    character(len=32) :: vname2d
+
+    real(r_kind),   pointer, contiguous :: cv_val(:), pw_all(:), a_p1(:), a_p2(:)
+    real(r_single), pointer, contiguous :: e_p1(:), e_p2(:)
+    type(r8_vec_ptr_) :: ae_val(n_ens)
+    type(r4_vec_ptr_) :: ep_val(n_ens)
+    real(r_kind) :: c_tile(EFM_TILE, 10)
+    !DIR$ ATTRIBUTES ALIGN: 64 :: c_tile
+
+    im=cvec%grid%im
+    jm=cvec%grid%jm
+    km=cvec%grid%km
+
+!   Check resolution consistency between static and ensemble components
+    nogood=im/=a_en(1)%grid%im.or.jm/=a_en(1)%grid%jm.or.km/=a_en(1)%grid%km
+    if (nogood) then
+       write(6,*) myname_,': static/ensemble vectors have inconsistent dims'
+       call stop2(999)
+    endif
+
+    call gsi_bundlegetpointer (cvec,cvars3d,ipc3d,istatus)
+    if(istatus/=0) then
+       write(6,*) myname_,': cannot find 3d pointers'
+       call stop2(999)
+    endif
+    call gsi_bundlegetpointer (cvec,cvars2d,ipc2d,istatus)
+    if(istatus/=0) then
+       write(6,*) myname_,': cannot find 2d pointers'
+       call stop2(999)
+    endif
+
+    if (n_ens <= 0) return
+
+    init_z = .false.
+    if (present(a_en_is_zero)) init_z = a_en_is_zero
+
+    ipic_ps  = 0
+    ipic_sst = 0
+    do ic2=1,nc2d
+       vname2d = trim(StrUpCase(cvars2d(ic2)))
+       if (vname2d == 'PS') then
+          ipic_ps = ipc2d(ic2)
+       else if (vname2d == 'SST') then
+          ipic_sst = ipc2d(ic2)
+       endif
+    enddo
+    km_ps = merge(km, 1_i_kind, pwgtflg)
+
+    ipx    = 1
+    nxy    = im * jm
+    ntiles = (nxy + EFM_TILE - 1) / EFM_TILE
+
+    cv_val => cvec%values
+    pw_all(1:nxy*km) => pwgt(:,:,:)
+    do n=1,n_ens
+       ae_val(n)%p => a_en(n)%values
+       ep_val(n)%p => en_perts(n,ibin)%valuesr4
+    enddo
+    a_off1 = a_en(1)%ival3(ipx) - 1
+    do ic3=1,nc3d
+       c_off3(ic3) = cvec%ival3(ipc3d(ic3)) - 1
+       e_off3(ic3) = en_perts(1,ibin)%ival3(ipc3d(ic3)) - 1
+    enddo
+    c_off_ps0  = 0 ; e_off_ps0  = 0
+    c_off_sst0 = 0 ; e_off_sst0 = 0
+    if (ipic_ps > 0) then
+       c_off_ps0 = cvec%ival2(ipic_ps) - 1
+       e_off_ps0 = en_perts(1,ibin)%ival2(ipic_ps) - 1
+    endif
+    if (ipic_sst > 0) then
+       c_off_sst0 = cvec%ival2(ipic_sst) - 1
+       e_off_sst0 = en_perts(1,ibin)%ival2(ipic_sst) - 1
+    endif
+
+!$omp parallel default(none) &
+!$omp shared(cv_val,ae_val,ep_val,pw_all,c_off3,e_off3,a_off1, &
+!$omp        c_off_ps0,e_off_ps0,c_off_sst0,e_off_sst0, &
+!$omp        nc3d,n_ens,km,nxy,ntiles,ipic_ps,ipic_sst,km_ps,init_z) &
+!$omp private(k,itile,ij0,tlen,koff,koff0,n,ic3,i,oc1,oc2,oc3,oc4,oa,oa0, &
+!$omp         oe1,oe2,oe3,oe4,oe5,oe6,oe7,oe8,oe9,oe10,a_p1,a_p2,e_p1,e_p2,c_tile)
+
+    if (nc3d == 10) then
+!$omp do collapse(2) schedule(static)
+       do k=1,km
+          do itile=1,ntiles
+             ij0   = (itile - 1) * EFM_TILE + 1
+             tlen  = min(EFM_TILE, nxy - ij0 + 1)
+             koff  = (k - 1) * nxy + ij0
+             koff0 = koff - 1
+             oa    = a_off1 + koff
+             oa0   = a_off1 + koff0
+
+             ! Pack 10 cvec slices once into 10 KB L1d-resident buffer
+             do ic3 = 1, 10
+                oc1 = c_off3(ic3) + koff0
+                !DIR$ IVDEP
+                do i = 1, tlen
+                   c_tile(i, ic3) = cv_val(oc1 + i)
+                enddo
+             enddo
+
+             oe1 = e_off3(1) + koff0 ; oe2  = e_off3(2)  + koff0
+             oe3 = e_off3(3) + koff0 ; oe4  = e_off3(4)  + koff0
+             oe5 = e_off3(5) + koff0 ; oe6  = e_off3(6)  + koff0
+             oe7 = e_off3(7) + koff0 ; oe8  = e_off3(8)  + koff0
+             oe9 = e_off3(9) + koff0 ; oe10 = e_off3(10) + koff0
+
+             ! Process 2 ensemble members per pass while c_tile sits in L1d
+             n = 1
+             do while (n + 1 <= n_ens)
+                a_p1 => ae_val(n)%p   ; e_p1 => ep_val(n)%p
+                a_p2 => ae_val(n+1)%p ; e_p2 => ep_val(n+1)%p
+                call efm_ad_tile_nc10_m2_(EFM_TILE, tlen, init_z, a_p1, a_p2, oa0, &
+                     c_tile, e_p1, e_p2, oe1, oe2, oe3, oe4, oe5, oe6, oe7, oe8, oe9, oe10)
+                if (ipic_ps > 0 .and. k <= km_ps) then
+                   call efm_ad_ps_sst_(tlen, (ipic_sst > 0 .and. k == 1), a_p1, oa, &
+                        cv_val, c_off_ps0 + ij0, c_off_sst0 + ij0, &
+                        e_p1,   e_off_ps0 + ij0, e_off_sst0 + ij0, pw_all, koff)
+                   call efm_ad_ps_sst_(tlen, (ipic_sst > 0 .and. k == 1), a_p2, oa, &
+                        cv_val, c_off_ps0 + ij0, c_off_sst0 + ij0, &
+                        e_p2,   e_off_ps0 + ij0, e_off_sst0 + ij0, pw_all, koff)
+                else if (ipic_sst > 0 .and. k == 1) then
+                   call efm_fwd_acc1_(tlen, cv_val, c_off_sst0 + ij0, a_p1, oa, e_p1, e_off_sst0 + ij0)
+                   call efm_fwd_acc1_(tlen, cv_val, c_off_sst0 + ij0, a_p2, oa, e_p2, e_off_sst0 + ij0)
+                endif
+                n = n + 2
+             enddo
+
+             if (n <= n_ens) then
+                a_p1 => ae_val(n)%p ; e_p1 => ep_val(n)%p
+                call efm_ad_tile_nc10_m1_(EFM_TILE, tlen, init_z, a_p1, oa0, &
+                     c_tile, e_p1, oe1, oe2, oe3, oe4, oe5, oe6, oe7, oe8, oe9, oe10)
+                if (ipic_ps > 0 .and. k <= km_ps) then
+                   call efm_ad_ps_sst_(tlen, (ipic_sst > 0 .and. k == 1), a_p1, oa, &
+                        cv_val, c_off_ps0 + ij0, c_off_sst0 + ij0, &
+                        e_p1,   e_off_ps0 + ij0, e_off_sst0 + ij0, pw_all, koff)
+                else if (ipic_sst > 0 .and. k == 1) then
+                   call efm_fwd_acc1_(tlen, cv_val, c_off_sst0 + ij0, a_p1, oa, e_p1, e_off_sst0 + ij0)
+                endif
+             endif
+          enddo
+       enddo
+!$omp end do
+    else
+!$omp do collapse(2) schedule(static)
+       do k=1,km
+          do itile=1,ntiles
+             ij0  = (itile - 1) * EFM_TILE + 1
+             tlen = min(EFM_TILE, nxy - ij0 + 1)
+             koff = (k - 1) * nxy + ij0
+             oa   = a_off1 + koff
+
+             do n=1,n_ens
+                a_p1 => ae_val(n)%p
+                e_p1 => ep_val(n)%p
+                if (init_z) then
+                   !DIR$ IVDEP
+                   do i = 0, tlen - 1
+                      a_p1(oa + i) = 0.0_r_kind
+                   enddo
+                endif
+
+                ic3 = 1
+                do while (ic3 + 3 <= nc3d)
+                   oc1 = c_off3(ic3)   + koff ; oe1 = e_off3(ic3)   + koff
+                   oc2 = c_off3(ic3+1) + koff ; oe2 = e_off3(ic3+1) + koff
+                   oc3 = c_off3(ic3+2) + koff ; oe3 = e_off3(ic3+2) + koff
+                   oc4 = c_off3(ic3+3) + koff ; oe4 = e_off3(ic3+3) + koff
+                   call efm_ad_acc4_(tlen, a_p1, oa, &
+                        cv_val, oc1, oc2, oc3, oc4, &
+                        e_p1, oe1, oe2, oe3, oe4)
+                   ic3 = ic3 + 4
+                enddo
+
+                do while (ic3 + 1 <= nc3d)
+                   oc1 = c_off3(ic3)   + koff ; oe1 = e_off3(ic3)   + koff
+                   oc2 = c_off3(ic3+1) + koff ; oe2 = e_off3(ic3+1) + koff
+                   call efm_ad_acc2_(tlen, a_p1, oa, &
+                        cv_val, oc1, oc2, e_p1, oe1, oe2)
+                   ic3 = ic3 + 2
+                enddo
+
+                if (ic3 <= nc3d) then
+                   oc1 = c_off3(ic3) + koff ; oe1 = e_off3(ic3) + koff
+                   call efm_fwd_acc1_(tlen, cv_val, oc1, a_p1, oa, e_p1, oe1)
+                endif
+
+                if (ipic_ps > 0 .and. k <= km_ps) then
+                   call efm_ad_ps_sst_(tlen, (ipic_sst > 0 .and. k == 1), a_p1, oa, &
+                        cv_val, c_off_ps0 + ij0, c_off_sst0 + ij0, &
+                        e_p1,   e_off_ps0 + ij0, e_off_sst0 + ij0, pw_all, koff)
+                else if (ipic_sst > 0 .and. k == 1) then
+                   call efm_fwd_acc1_(tlen, cv_val, c_off_sst0 + ij0, a_p1, oa, e_p1, e_off_sst0 + ij0)
+                endif
+             enddo
+          enddo
+       enddo
+!$omp end do
+    endif
+!$omp end parallel
+    return
+  end subroutine ensemble_forward_model_ad
+#endif
 
   subroutine ensemble_forward_model_ad_dual_res(cvec,a_en,ibin)
 !$$$  subprogram documentation block
@@ -2303,7 +3135,9 @@ end subroutine normal_new_factorization_rf_y
     im=a_en(1)%grid%im
     jm=a_en(1)%grid%jm
     km=a_en(1)%grid%km
-!$omp parallel do schedule(dynamic,1) private(j,n,ic3,k,i,ic2,ipic)
+
+!$omp parallel do schedule(dynamic,1), default(none), private(j,n,k,i,ic2,ipic,km_tmp), &
+!$omp shared(n_ens,nc3d,ipc3d,km,jm,im,a_en,work_ens,en_perts,ibin,nc2d,ipc2d,cvars2d,pwgtflg,ipx,pwgt)
     do n=1,n_ens
        do ic3=1,nc3d
           ipic=ipc3d(ic3)
@@ -2563,6 +3397,7 @@ end subroutine normal_new_factorization_rf_y
   
 end subroutine special_sd2h
 
+#ifdef USE_ORIG
 subroutine sqrt_beta_s_mult_cvec(grady)
 !$$$  subprogram documentation block
 !                .      .    .                                       .
@@ -2909,6 +3744,312 @@ subroutine sqrt_beta_e_mult_bundle(aens)
 
   return
 end subroutine sqrt_beta_e_mult_bundle
+#else
+subroutine sqrt_beta_s_mult_cvec(grady)
+  use m_kinds, only: r_kind,i_kind
+  use gsi_4dvar, only: nsubwin
+  use hybrid_ensemble_parameters, only: oz_univ_static
+  use hybrid_ensemble_parameters, only: sqrt_beta_s
+  use hybrid_ensemble_parameters, only: sst_staticB
+  use gsi_bundlemod, only: gsi_bundlegetpointer
+  use control_vectors,only: control_vector
+#ifdef USE_ALL_ORIGINAL
+  use timermod, only: timer_ini,timer_fnl
+#endif /* USE_ALL_ORIGINAL */
+  use gridmod, only: nsig,lat2,lon2
+
+  implicit none
+
+  type(control_vector),intent(inout) :: grady
+
+  type :: r8_vec_ptr_
+     real(r_kind), pointer, contiguous :: p(:) => null()
+  end type r8_vec_ptr_
+
+  character(len=*),parameter::myname_=myname//'*sqrt_beta_s_mult_cvec'
+  integer(i_kind) :: k,ii,ic2,ic3,istatus,nxy,nact3,nact2,idx,koff
+  integer(i_kind) :: ipc3d(nc3d),ipc2d(nc2d)
+  integer(i_kind) :: off3(max(1,nc3d)),off2(max(1,nc2d))
+  real(r_kind), pointer, contiguous :: s_p(:)
+  type(r8_vec_ptr_) :: step_val(nsubwin)
+  real(r_kind) :: b1
+
+#ifdef USE_ALL_ORIGINAL
+  call timer_ini('sqrt_beta_s_mult_cvec')
+#endif /* USE_ALL_ORIGINAL */
+
+  call gsi_bundlegetpointer ( grady%step(1), cvars3d, ipc3d, istatus )
+  if ( istatus /= 0 ) then
+     write(6,*) myname_,': cannot proceed, CV does not contain ens-required 3d fields'
+     call stop2(999)
+  endif
+  call gsi_bundlegetpointer ( grady%step(1), cvars2d, ipc2d, istatus )
+  if ( istatus /= 0 ) then
+     write(6,*) myname_,': cannot proceed, CV does not contain ens-required 2d fields'
+     call stop2(999)
+  endif
+
+  nact3 = 0
+  do ic3=1,nc3d
+     if ( trim(StrUpCase(cvars3d(ic3))) == 'OZ' .and. oz_univ_static ) cycle
+     nact3 = nact3 + 1
+     off3(nact3) = grady%step(1)%ival3(ipc3d(ic3)) - 1
+  enddo
+
+  nact2 = 0
+  do ic2=1,nc2d
+     if ( trim(StrUpCase(cvars2d(ic2))) == 'SST' ) then
+        if (sst_staticB) then
+           cycle
+        else
+           if (mype==0) write(6,*) myname_, ': scale static SST B-error by ', sqrt_beta_s(1)
+        endif
+     endif
+     nact2 = nact2 + 1
+     off2(nact2) = grady%step(1)%ival2(ipc2d(ic2))
+  enddo
+
+  do ii=1,nsubwin
+     step_val(ii)%p => grady%step(ii)%values
+  enddo
+  nxy = lat2 * lon2
+  b1  = sqrt_beta_s(1)
+
+!$omp parallel default(none) &
+!$omp shared(step_val,sqrt_beta_s,off3,off2,nsubwin,nact3,nact2,nsig,nxy,b1) &
+!$omp private(ii,idx,k,koff,s_p)
+  if (nact3 > 0) then
+!$omp do collapse(3) schedule(static)
+     do ii=1,nsubwin
+        do idx=1,nact3
+           do k=1,nsig
+              s_p  => step_val(ii)%p
+              koff = off3(idx) + (k - 1) * nxy + 1
+              call efm_scale_1d_(nxy, sqrt_beta_s(k), s_p, koff)
+           enddo
+        enddo
+     enddo
+!$omp end do nowait
+  endif
+
+  if (nact2 > 0) then
+!$omp do collapse(2) schedule(static)
+     do ii=1,nsubwin
+        do idx=1,nact2
+           s_p => step_val(ii)%p
+           call efm_scale_1d_(nxy, b1, s_p, off2(idx))
+        enddo
+     enddo
+!$omp end do nowait
+  endif
+!$omp end parallel
+
+#ifdef USE_ALL_ORIGINAL
+  call timer_fnl('sqrt_beta_s_mult_cvec')
+#endif /* USE_ALL_ORIGINAL */
+
+  return
+end subroutine sqrt_beta_s_mult_cvec
+
+subroutine sqrt_beta_s_mult_bundle(grady)
+  use m_kinds, only: r_kind,i_kind
+  use hybrid_ensemble_parameters, only: oz_univ_static
+  use hybrid_ensemble_parameters, only: sqrt_beta_s
+  use hybrid_ensemble_parameters, only: sst_staticB
+  use gsi_bundlemod, only: gsi_bundle
+  use gsi_bundlemod, only: gsi_bundlegetpointer
+#ifdef USE_ALL_ORIGINAL
+  use timermod, only: timer_ini,timer_fnl
+#endif /* USE_ALL_ORIGINAL */
+  use gridmod, only: nsig,lat2,lon2
+
+  implicit none
+
+  type(gsi_bundle),intent(inout) :: grady
+
+  character(len=*),parameter::myname_=myname//'*sqrt_beta_s_mult_bundle'
+  integer(i_kind) :: k,ic2,ic3,istatus,nxy,nact3,nact2,idx,koff
+  integer(i_kind) :: ipc3d(nc3d),ipc2d(nc2d)
+  integer(i_kind) :: off3(max(1,nc3d)),off2(max(1,nc2d))
+  real(r_kind), pointer, contiguous :: g_val(:)
+  real(r_kind) :: b1
+
+#ifdef USE_ALL_ORIGINAL
+  call timer_ini('sqrt_beta_s_mult_bundle')
+#endif /* USE_ALL_ORIGINAL */
+
+  call gsi_bundlegetpointer ( grady, cvars3d, ipc3d, istatus )
+  if ( istatus /= 0 ) then
+     write(6,*) myname_,': cannot proceed, CV does not contain ens-required 3d fields'
+     call stop2(999)
+  endif
+  call gsi_bundlegetpointer ( grady, cvars2d, ipc2d, istatus )
+  if ( istatus /= 0 ) then
+     write(6,*) myname_,': cannot proceed, CV does not contain ens-required 2d fields'
+     call stop2(999)
+  endif
+
+  nact3 = 0
+  do ic3=1,nc3d
+     if ( trim(StrUpCase(cvars3d(ic3))) == 'OZ' .and. oz_univ_static ) cycle
+     nact3 = nact3 + 1
+     off3(nact3) = grady%ival3(ipc3d(ic3)) - 1
+  enddo
+
+  nact2 = 0
+  do ic2=1,nc2d
+     if ( trim(StrUpCase(cvars2d(ic2))) == 'SST' ) then
+        if (sst_staticB) then
+           cycle
+        else
+           if (mype==0) write(6,*) myname_, ': scale static SST B-error by ', sqrt_beta_s(1)
+        endif
+     endif
+     nact2 = nact2 + 1
+     off2(nact2) = grady%ival2(ipc2d(ic2))
+  enddo
+
+  g_val => grady%values
+  nxy   = lat2 * lon2
+  b1    = sqrt_beta_s(1)
+
+!$omp parallel default(none) &
+!$omp shared(g_val,sqrt_beta_s,off3,off2,nact3,nact2,nsig,nxy,b1) &
+!$omp private(idx,k,koff)
+  if (nact3 > 0) then
+!$omp do collapse(2) schedule(static)
+     do idx=1,nact3
+        do k=1,nsig
+           koff = off3(idx) + (k - 1) * nxy + 1
+           call efm_scale_1d_(nxy, sqrt_beta_s(k), g_val, koff)
+        enddo
+     enddo
+!$omp end do nowait
+  endif
+
+  if (nact2 > 0) then
+!$omp do schedule(static)
+     do idx=1,nact2
+        call efm_scale_1d_(nxy, b1, g_val, off2(idx))
+     enddo
+!$omp end do nowait
+  endif
+!$omp end parallel
+
+#ifdef USE_ALL_ORIGINAL
+  call timer_fnl('sqrt_beta_s_mult_bundle')
+#endif /* USE_ALL_ORIGINAL */
+
+  return
+end subroutine sqrt_beta_s_mult_bundle
+
+subroutine sqrt_beta_e_mult_cvec(grady)
+  use m_kinds, only: r_kind,i_kind
+  use gsi_4dvar, only: nsubwin
+  use hybrid_ensemble_parameters, only: n_ens,sqrt_beta_e,grd_ens
+  use control_vectors,only: control_vector
+#ifdef USE_ALL_ORIGINAL
+  use timermod, only: timer_ini,timer_fnl
+#endif /* USE_ALL_ORIGINAL */
+  use gridmod, only: nsig
+
+  implicit none
+
+  type(control_vector),intent(inout) :: grady
+
+  type :: r8_vec_ptr_
+     real(r_kind), pointer, contiguous :: p(:) => null()
+  end type r8_vec_ptr_
+
+  integer(i_kind) :: k,ii,nn,nxy,a_off1,koff
+  real(r_kind), pointer, contiguous :: a_p(:)
+  type(r8_vec_ptr_) :: aens_val(nsubwin, max(1,n_ens))
+
+#ifdef USE_ALL_ORIGINAL
+  call timer_ini('sqrt_beta_e_mult')
+#endif /* USE_ALL_ORIGINAL */
+
+  if (n_ens > 0) then
+     do nn=1,n_ens
+        do ii=1,nsubwin
+           aens_val(ii,nn)%p => grady%aens(ii,nn)%values
+        enddo
+     enddo
+     a_off1 = grady%aens(1,1)%ival3(1) - 1
+     nxy    = grd_ens%lat2 * grd_ens%lon2
+
+!$omp parallel do collapse(3) schedule(static) default(none) &
+!$omp shared(aens_val,sqrt_beta_e,n_ens,nsubwin,nsig,nxy,a_off1) &
+!$omp private(nn,ii,k,koff,a_p)
+     do nn=1,n_ens
+        do ii=1,nsubwin
+           do k=1,nsig
+              a_p  => aens_val(ii,nn)%p
+              koff = a_off1 + (k - 1) * nxy + 1
+              call efm_scale_1d_(nxy, sqrt_beta_e(k), a_p, koff)
+           enddo
+        enddo
+     enddo
+  endif
+
+#ifdef USE_ALL_ORIGINAL
+  call timer_fnl('sqrt_beta_e_mult')
+#endif /* USE_ALL_ORIGINAL */
+
+  return
+end subroutine sqrt_beta_e_mult_cvec
+
+subroutine sqrt_beta_e_mult_bundle(aens)
+  use m_kinds, only: r_kind,i_kind
+  use hybrid_ensemble_parameters, only: n_ens,sqrt_beta_e,grd_ens
+  use gsi_bundlemod, only: gsi_bundle
+#ifdef USE_ALL_ORIGINAL
+  use timermod, only: timer_ini,timer_fnl
+#endif /* USE_ALL_ORIGINAL */
+  use gridmod, only: nsig
+
+  implicit none
+
+  type(gsi_bundle),intent(inout) :: aens(n_ens)
+
+  type :: r8_vec_ptr_
+     real(r_kind), pointer, contiguous :: p(:) => null()
+  end type r8_vec_ptr_
+
+  integer(i_kind) :: k,nn,nxy,a_off1,koff
+  real(r_kind), pointer, contiguous :: a_p(:)
+  type(r8_vec_ptr_) :: aens_val(max(1,n_ens))
+
+#ifdef USE_ALL_ORIGINAL
+  call timer_ini('sqrt_beta_e_mult')
+#endif /* USE_ALL_ORIGINAL */
+
+  if (n_ens > 0) then
+     do nn=1,n_ens
+        aens_val(nn)%p => aens(nn)%values
+     enddo
+     a_off1 = aens(1)%ival3(1) - 1
+     nxy    = grd_ens%lat2 * grd_ens%lon2
+
+!$omp parallel do collapse(2) schedule(static) default(none) &
+!$omp shared(aens_val,sqrt_beta_e,n_ens,nsig,nxy,a_off1) &
+!$omp private(nn,k,koff,a_p)
+     do nn=1,n_ens
+        do k=1,nsig
+           a_p  => aens_val(nn)%p
+           koff = a_off1 + (k - 1) * nxy + 1
+           call efm_scale_1d_(nxy, sqrt_beta_e(k), a_p, koff)
+        enddo
+     enddo
+  endif
+
+#ifdef USE_ALL_ORIGINAL
+  call timer_fnl('sqrt_beta_e_mult')
+#endif /* USE_ALL_ORIGINAL */
+
+  return
+end subroutine sqrt_beta_e_mult_bundle
+#endif
 
 subroutine destroy_sf_xy
     deallocate(nsend_sd2h,ndsend_sd2h,nrecv_sd2h,ndrecv_sd2h)

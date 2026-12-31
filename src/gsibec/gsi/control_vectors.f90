@@ -434,7 +434,7 @@ subroutine final_anacv
 end subroutine final_anacv
 
 ! ----------------------------------------------------------------------
-subroutine allocate_cv(ycv)
+subroutine allocate_cv(ycv, zero_aens)
 !$$$  subprogram documentation block
 !                .      .    .                                       .
 ! subprogram:    allocate_cv
@@ -465,10 +465,12 @@ subroutine allocate_cv(ycv)
 
   implicit none
   type(control_vector), intent(  out) :: ycv
+  logical, optional   , intent(in   ) :: zero_aens
   integer(i_kind) :: ii,jj,nn,ndim,ierror,n_step,n_aens
   character(len=256)::bname
   character(len=max_varname_length)::ltmp(1) 
   type(gsi_grid) :: grid_motley
+  logical :: do_zero_aens
 
   if (ycv%lallocated) then
      write(6,*)'allocate_cv: vector already allocated'
@@ -609,7 +611,22 @@ subroutine allocate_cv(ycv)
   m_vec_alloc=m_vec_alloc+1
   max_vec_alloc=MAX(max_vec_alloc,m_vec_alloc)
 
-  ycv=zero
+  do_zero_aens = .true.
+  if (present(zero_aens)) do_zero_aens = zero_aens
+
+  if (do_zero_aens .or. .not. l_hyb_ens) then
+     ycv = zero
+  else
+     do jj = 1, nsubwin
+!$omp parallel do schedule(static) private(ii) if(ycv%step(jj)%ndim > 65536)
+        do ii = 1, ycv%step(jj)%ndim
+           ycv%step(jj)%values(ii) = zero
+        end do
+     end do
+     if (nsclen > 0) ycv%predr = zero
+     if (npclen > 0) ycv%predp = zero
+     if (ntclen > 0) ycv%predt = zero
+  end if
   return
 end subroutine allocate_cv
 ! ----------------------------------------------------------------------
@@ -709,6 +726,7 @@ subroutine assign_scalar2cv(ycv,pval)
   real(r_kind)        , intent(in   ) :: pval
   integer(i_kind) :: ii
 
+  !$omp parallel do schedule(static) private(ii) if(ycv%lencv > 65536)
   DO ii=1,ycv%lencv
      ycv%values(ii)=pval
   ENDDO
@@ -750,6 +768,7 @@ subroutine assign_cv2cv(ycv,xcv)
      call stop2(110)
   end if
 
+  !$omp parallel do schedule(static) private(ii) if(ycv%lencv > 65536)
   DO ii=1,ycv%lencv
      ycv%values(ii)=xcv%values(ii)
   ENDDO
@@ -792,6 +811,7 @@ subroutine assign_array2cv(ycv,parray)
   end if
 
 
+  !$omp parallel do schedule(static) private(ii) if(ycv%lencv > 65536)
   DO ii=1,ycv%lencv
      ycv%values(ii)=parray(ii)
   ENDDO
@@ -832,6 +852,7 @@ subroutine assign_cv2array(parray,ycv)
      call stop2(112)
   end if
 
+  !$omp parallel do schedule(static) private(ii) if(ycv%lencv > 65536)
   DO ii=1,ycv%lencv
      parray(ii)=ycv%values(ii)
   ENDDO
@@ -1340,6 +1361,7 @@ subroutine axpy(alpha,xcv,ycv)
      call stop2(115)
   end if
 
+  !$omp parallel do schedule(static) private(ii) if(ycv%lencv > 65536)
   DO ii=1,ycv%lencv
      ycv%values(ii) = ycv%values(ii) + alpha * xcv%values(ii)
   ENDDO

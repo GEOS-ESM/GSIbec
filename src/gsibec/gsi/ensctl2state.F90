@@ -1,3 +1,25 @@
+module ensctl2state_ws_mod
+  use m_kinds, only: i_kind
+  use gsi_bundlemod, only: gsi_bundle, gsi_bundledestroy
+  implicit none
+  type(gsi_bundle), save :: wbundle_c
+  logical,          save :: wbundle_c_init = .false.
+contains
+  subroutine free_ensctl2state_ws()
+    integer(i_kind) :: istatus
+    if (wbundle_c_init) then
+       call gsi_bundledestroy(wbundle_c, istatus)
+       wbundle_c_init = .false.
+    end if
+  end subroutine free_ensctl2state_ws
+end module ensctl2state_ws_mod
+
+subroutine ensctl2state_cleanup()
+  use ensctl2state_ws_mod, only: free_ensctl2state_ws
+  implicit none
+  call free_ensctl2state_ws()
+end subroutine ensctl2state_cleanup
+
 subroutine ensctl2state(xhat,mval,eval)
 !$$$  subprogram documentation block
 !                .      .    .                                       .
@@ -51,6 +73,7 @@ use cwhydromod, only: cw2hydro_tl_hwrf
 use timermod, only: timer_ini,timer_fnl
 #endif /* USE_ALL_ORIGINAL */
 use gridmod, only: nems_nmmb_regional
+use ensctl2state_ws_mod, only: wbundle_c, wbundle_c_init, free_ensctl2state_ws
 implicit none
 
 ! Declare passed variables
@@ -65,7 +88,6 @@ integer(i_kind) :: jj,ic,id,istatus,nclouds
 
 integer(i_kind), parameter :: ncvars = 8
 integer(i_kind) :: icps(ncvars)
-type(gsi_bundle):: wbundle_c ! work bundle
 character(len=3), parameter :: mycvars(ncvars) = (/  &  ! vars from CV needed here
                                'sf ', 'vp ', 'ps ', 't  ',    &
                                'q  ', 'cw ', 'w  ', 'dw '/)
@@ -142,12 +164,19 @@ if(.not. do_normal_rh_to_q) then
 end if
 do_tv_to_tsen    =lc_t .and.ls_q .and.ls_tsen
 do_getuv         =lc_sf.and.lc_vp.and.ls_u.and.ls_v
-!  Create a temporary bundle similar to xhat, and copy contents of xhat into it
-call gsi_bundlecreate ( wbundle_c, xhat%step(1), 'ensctl2state work', istatus )
-if(istatus/=0) then
-   write(6,*) trim(myname), ': trouble creating work bundle'
-   call stop2(999)
-endif
+
+!  Create/reuse persistent work bundle similar to xhat
+if (wbundle_c_init) then
+   if (wbundle_c%ndim /= xhat%step(1)%ndim) call free_ensctl2state_ws()
+end if
+if (.not. wbundle_c_init) then
+   call gsi_bundlecreate ( wbundle_c, xhat%step(1), 'ensctl2state work', istatus )
+   if(istatus/=0) then
+      write(6,*) trim(myname), ': trouble creating work bundle'
+      call stop2(999)
+   endif
+   wbundle_c_init = .true.
+end if
 
 do_cw_to_hydro = .false.
 do_cw_to_hydro = lc_cw .and. ls_ql .and. ls_qi
@@ -155,7 +184,6 @@ do_cw_to_hydro_hwrf = .false.
 do_cw_to_hydro_hwrf = lc_cw.and.ls_ql.and.ls_qi.and.ls_qr.and.ls_qs.and.ls_qg.and.ls_qh
 
 ! Initialize ensemble contribution to zero
-!$omp parallel do schedule(dynamic,1) private(jj)
 do jj=1,ntlevs_ens 
    eval(jj)%values=zero
 end do
@@ -298,12 +326,6 @@ do jj=1,ntlevs_ens
    if(do_tv_to_tsen) call tv_to_tsen(sv_tv,sv_q,sv_tsen)
 
 end do  ! ntlevs
-
-call gsi_bundledestroy(wbundle_c,istatus)
-if(istatus/=0) then
-   write(6,*) trim(myname), ': trouble destroying work bundle'
-   call stop2(999)
-endif
 
 if (nclouds>0) deallocate(clouds)
 

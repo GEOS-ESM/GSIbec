@@ -12,6 +12,39 @@ ecbuild_add_library( TARGET ${PROJECT_NAME}
                      INSTALL_HEADERS LISTED
                      LINKER_LANGUAGE ${${PROJECT_NAME}_LINKER_LANGUAGE})
 
+option(GSIBEC_OPT_AVX2_HOTKERNELS
+  "Apply -O3 -march=core-avx2 -fp-model=source -no-fma to hot GSI BEC kernels on Intel Fortran"
+  ON)
+
+if(GSIBEC_OPT_AVX2_HOTKERNELS
+   AND CMAKE_Fortran_COMPILER_ID MATCHES "^Intel"
+   AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64)$")
+
+  set(_gsibec_avx2_sources
+    gsi/hybrid_ensemble_isotropic.F90
+    gsi/general_sub2grid_mod.f90
+    # Optional additional hot kernels (enable and test separately if desired):
+    # gsi/smoothrf.F90
+    # gsi/smooth_polcarf.f90
+    # gsi/portable_fftpack_mod.F90
+  )
+
+  set_property(SOURCE ${_gsibec_avx2_sources}
+    APPEND PROPERTY COMPILE_OPTIONS
+      -O3
+      -march=core-avx2
+      -fp-model=precise
+      -no-fma
+  )
+endif()
+
+if( TARGET OpenMP::OpenMP_Fortran )
+  target_link_libraries( ${PROJECT_NAME} PUBLIC OpenMP::OpenMP_Fortran )
+endif()
+if( TARGET OpenMP::OpenMP_C )
+  target_link_libraries( ${PROJECT_NAME} PRIVATE OpenMP::OpenMP_C )
+endif()
+
 #if(OPENMP)
 #  target_link_libraries( ${PROJECT_NAME} PUBLIC OpenMP::OpenMP_Fortran )
 #endif()

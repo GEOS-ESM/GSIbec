@@ -329,7 +329,7 @@ module hybrid_ensemble_parameters
   real(r_kind),allocatable,dimension(:) :: s_ens_hv,s_ens_vv
   real(r_kind),allocatable,dimension(:) :: sqrt_beta_s,sqrt_beta_e
   real(r_kind),allocatable,dimension(:) :: beta_s,beta_e
-  real(r_kind),allocatable,dimension(:,:,:) :: pwgt
+  real(r_kind),allocatable,target,dimension(:,:,:) :: pwgt
 !    nval_lenz_en is total length of ensemble extended control variable for sqrt
 !    minimization mode
 !NOTE:   for sqrt minimization, nval_lenz_en =
