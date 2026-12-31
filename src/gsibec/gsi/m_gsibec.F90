@@ -923,7 +923,7 @@ contains
   if (iadtest(3)) call adtest_bkgerr(g1=gradx,g2=grady)
   if (iadtest(4)) call adtest_stvp2uv(1,mype)
 
-  call control2state(grady,mval,sbias)
+  !call control2state(grady,mval,sbias)
 ! if so write out fields from gsi (in GSI units)
   if(bkgv_write_sv/='null') &
   call write_bundle(sval(ntguessig),trim(bkgv_write_sv)//'_final')

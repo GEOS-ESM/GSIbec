@@ -1,3 +1,25 @@
+module control2state_ws_mod
+  use m_kinds, only: i_kind
+  use gsi_bundlemod, only: gsi_bundle, gsi_bundledestroy
+  implicit none
+  type(gsi_bundle), save :: wbundle
+  logical,          save :: wbundle_init = .false.
+contains
+  subroutine free_control2state_ws()
+    integer(i_kind) :: istatus
+    if (wbundle_init) then
+       call gsi_bundledestroy(wbundle, istatus)
+       wbundle_init = .false.
+    end if
+  end subroutine free_control2state_ws
+end module control2state_ws_mod
+
+subroutine control2state_cleanup()
+  use control2state_ws_mod, only: free_control2state_ws
+  implicit none
+  call free_control2state_ws()
+end subroutine control2state_cleanup
+
 subroutine control2state(xhat,sval,bval)
 !$$$  subprogram documentation block
 !                .      .    .                                       .
@@ -80,6 +102,7 @@ use mpeu_util, only: getindex
 use constants, only : max_varname_length, zero
 use general_sub2grid_mod, only: general_sub2grid,general_grid2sub
 use general_commvars_mod, only: s2g_cv
+use control2state_ws_mod, only: wbundle, wbundle_init, free_control2state_ws
 implicit none
   
 ! Declare passed variables  
@@ -91,9 +114,8 @@ type(predictors)    , intent(inout) :: bval
 character(len=*),parameter::myname='control2state'
 character(len=max_varname_length),allocatable,dimension(:) :: gases
 character(len=max_varname_length),allocatable,dimension(:) :: clouds
-real(r_kind),dimension(nlat*nlon*s2g_cv%nlevs_alloc)      :: hwork
+real(r_kind),allocatable,dimension(:) :: hwork
 integer(i_kind) :: ii,jj,ic,id,ngases,nclouds,istatus,istatus_oz 
-type(gsi_bundle):: wbundle ! work bundle
 
 ! Note: The following does not aim to get all variables in
 !       the state and control vectors, but rather the ones
@@ -226,32 +248,40 @@ call gsi_bundlegetpointer (xhat%step(1),'ext2',icext2,istatus)
 ! Loop over control steps
 do jj=1,nsubwin
 
-!  Create a temporary bundle similar to xhat, and copy contents of xhat into it
-   call gsi_bundlecreate ( wbundle, xhat%step(jj), 'control2state work', istatus )
-   if(istatus/=0) then
-      write(6,*) trim(myname), ': trouble creating work bundle'
-      call stop2(999)
-   endif
-   wbundle=xhat%step(jj)
+   !  Reuse persistent work bundle and copy contents of xhat into it in parallel
+   if (wbundle_init) then
+      if (wbundle%ndim /= xhat%step(jj)%ndim) call free_control2state_ws()
+   end if
+   if (.not. wbundle_init) then
+      call gsi_bundlecreate ( wbundle, xhat%step(jj), 'control2state work', istatus )
+      if(istatus/=0) then
+         write(6,*) trim(myname), ': trouble creating work bundle'
+         call stop2(999)
+      endif
+      wbundle_init = .true.
+   end if
+   !$omp parallel do schedule(static) private(ii)
+   do ii=1,wbundle%ndim
+      wbundle%values(ii)=xhat%step(jj)%values(ii)
+   end do
 
 !  Get pointers to required control variables
 
    if(ladtest_obs) then
+      allocate(hwork(nlat*nlon*s2g_cv%nlevs_alloc))
 ! Convert from subdomain to full horizontal field distributed among processors
       call general_sub2grid(s2g_cv,wbundle%values,hwork)
 ! Put back onto subdomains
       call general_grid2sub(s2g_cv,hwork,wbundle%values)
+      deallocate(hwork)
    end if
 
-!$omp parallel sections private(istatus,ii,ic,id,sv_u,sv_v,sv_prse,sv_q,sv_tsen,uland,vland,uwter,vwter) 
-
-!$omp section
-
+!  Convert streamfunction and velocity potential to u,v outside parallel sections
+!  so getuv's internal OpenMP regions (sub2grid, stvp2uv, grid2sub) use all threads.
    call gsi_bundlegetpointer (wbundle,'sf' ,cv_sf,istatus)
    call gsi_bundlegetpointer (wbundle,'vp' ,cv_vp,istatus)
    call gsi_bundlegetpointer (sval(jj),'u' ,sv_u ,istatus)
    call gsi_bundlegetpointer (sval(jj),'v' ,sv_v ,istatus)
-!  Convert streamfunction and velocity potential to u,v
    if(do_getuv) then
       if (twodvar_regional .and. icsfwter>0 .and. icvpwter>0) then
          call gsi_bundlegetpointer (wbundle,'sfwter',cv_sfwter,istatus)
@@ -286,6 +316,8 @@ do jj=1,nsubwin
          enddo
       end if
    end if
+
+!$omp parallel sections private(istatus,ic,id,sv_prse,sv_q,sv_tsen,sv_rank3)
 
 !$omp section
 !  Get pointers to required state variables
@@ -439,13 +471,6 @@ do jj=1,nsubwin
    enddo
 
 !$omp end parallel sections
-
-! Clean up
-   call gsi_bundledestroy(wbundle,istatus)
-   if(istatus/=0) then
-      write(6,*) trim(myname), ': trouble destroying work bundle'
-      call stop2(999)
-   endif
 
 end do
 

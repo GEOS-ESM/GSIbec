@@ -50,11 +50,12 @@ subroutine getuv(u,v,st,vp,iflg)
   integer(i_kind) i,j,k
 
   real(r_kind),allocatable,dimension(:,:,:,:):: work1,worksub
-  real(r_kind),dimension(nlat,nlon)::awork,bwork
+  real(r_kind),allocatable,dimension(:,:):: awork,bwork
 
   allocate(worksub(2,s2guv%lat2,s2guv%lon2,s2guv%nsig))
 
   if(iflg == 0)then
+     !$omp parallel do schedule(static) private(k,j,i)
      do k=1,nsig
         do j=1,lon2
            do i=1,lat2
@@ -64,6 +65,7 @@ subroutine getuv(u,v,st,vp,iflg)
         end do
      end do
   else
+     !$omp parallel do schedule(static) private(k,j,i)
      do k=1,nsig
         do j=1,lon2
            do i=1,lat2
@@ -78,6 +80,7 @@ subroutine getuv(u,v,st,vp,iflg)
   call general_sub2grid(s2guv,worksub,work1)
 
   if(regional)then
+     allocate(awork(nlat,nlon), bwork(nlat,nlon))
      if(iflg == 0)then
         do k=s2guv%kbegin_loc,s2guv%kend_loc
            call psichi2uv_reg(work1(1,:,:,k),work1(2,:,:,k),awork,bwork)
@@ -88,6 +91,7 @@ subroutine getuv(u,v,st,vp,iflg)
               end do
            end do
         end do
+     
      else
         do k=s2guv%kbegin_loc,s2guv%kend_loc
            call psichi2uvt_reg(work1(1,:,:,k),work1(2,:,:,k),awork,bwork)
@@ -99,6 +103,7 @@ subroutine getuv(u,v,st,vp,iflg)
            end do
         end do
      end if
+    deallocate(awork, bwork)
   else
      if(iflg == 0)then
         do k=s2guv%kbegin_loc,s2guv%kend_loc
@@ -114,6 +119,7 @@ subroutine getuv(u,v,st,vp,iflg)
   call general_grid2sub(s2guv,work1,worksub)
   deallocate(work1)
   if(iflg == 0) then
+     !$omp parallel do schedule(static) private(k,j,i)
      do k=1,nsig
         do j=1,lon2
            do i=1,lat2
@@ -123,6 +129,7 @@ subroutine getuv(u,v,st,vp,iflg)
         end do
      end do
   else
+     !$omp parallel do schedule(static) private(k,j,i)
      do k=1,nsig
         do j=1,lon2
            do i=1,lat2
