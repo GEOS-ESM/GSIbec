@@ -857,10 +857,8 @@ contains
     call allocate_state(mval(ii))
   end do
   call allocate_preds(sbias)
-  call allocate_cv(gradx)
-  call allocate_cv(grady)
-  gradx=zero
-  grady=zero
+  call allocate_cv(gradx, zero_aens=(.not. l_hyb_ens))
+  call allocate_cv(grady, zero_aens=(.not. l_hyb_ens))
 
 ! get test vector (mval)
 ! call get_state_perts_ (mval(1))
@@ -885,7 +883,7 @@ contains
      do ii=1,ntlevs_ens
         eval(ii)=sval(ii)
      end do
-     call ensctl2state_ad(eval,mval(1),gradx)
+     call ensctl2state_ad_zero(eval,mval(1),gradx)
   else
      mval(1)=sval(1)
      do ii=2,ntlevs_ens

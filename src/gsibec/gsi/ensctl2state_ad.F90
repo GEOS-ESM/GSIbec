@@ -1,4 +1,26 @@
-subroutine ensctl2state_ad(eval,mval,grad)
+module ensctl2state_ad_ws_mod
+  use m_kinds, only: i_kind
+  use gsi_bundlemod, only: gsi_bundle, gsi_bundledestroy
+  implicit none
+  type(gsi_bundle), save :: wbundle_c
+  logical,          save :: wbundle_c_init = .false.
+contains
+  subroutine free_ensctl2state_ad_ws()
+    integer(i_kind) :: istatus
+    if (wbundle_c_init) then
+       call gsi_bundledestroy(wbundle_c, istatus)
+       wbundle_c_init = .false.
+    end if
+  end subroutine free_ensctl2state_ad_ws
+end module ensctl2state_ad_ws_mod
+
+subroutine ensctl2state_ad_cleanup()
+  use ensctl2state_ad_ws_mod, only: free_ensctl2state_ad_ws
+  implicit none
+  call free_ensctl2state_ad_ws()
+end subroutine ensctl2state_ad_cleanup
+
+subroutine ensctl2state_ad_impl(eval,mval,grad,a_en_is_zero)
 !$$$  subprogram documentation block
 !                .      .    .                                       .
 ! subprogram:    ensctl2state_ad
@@ -50,12 +72,14 @@ use cwhydromod, only: cw2hydro_ad_hwrf
 use timermod, only: timer_ini,timer_fnl
 #endif /* USE_ALL_ORIGINAL */
 use gridmod, only: nems_nmmb_regional
+use ensctl2state_ad_ws_mod, only: wbundle_c, wbundle_c_init, free_ensctl2state_ad_ws
 implicit none
 
 ! Declare passed variables
 type(control_vector), intent(inout) :: grad
 type(gsi_bundle)    , intent(inout) :: mval
 type(gsi_bundle)    , intent(in   ) :: eval(ntlevs_ens)
+logical             , intent(in)    :: a_en_is_zero
 
 ! Declare local variables
 character(len=*),parameter::myname='ensctl2state_ad'
@@ -64,7 +88,6 @@ integer(i_kind) :: jj,ic,id,istatus,nclouds
 
 integer(i_kind), parameter :: ncvars = 8 
 integer(i_kind) :: icps(ncvars)
-type(gsi_bundle):: wbundle_c ! work bundle
 character(len=3), parameter :: mycvars(ncvars) = (/  &  ! vars from CV needed here
                                'sf ', 'vp ', 'ps ', 't  ',    &
                                'q  ', 'cw ', 'w  ', 'dw '/)
@@ -148,13 +171,22 @@ do_cw_to_hydro_ad_hwrf=lc_cw.and.ls_ql.and.ls_qi.and.ls_qr.and.ls_qs.and.ls_qg.a
 wdw_exist = lc_w.and.lc_dw.and.ls_w.and.ls_dw
 
 ! Initialize
-mval%values=zero
-!  Create a temporary bundle similar to grad, and copy contents of grad into it
-call gsi_bundlecreate ( wbundle_c, grad%step(1), 'ensctl2state_ad work', istatus )
-if(istatus/=0) then
-   write(6,*) trim(myname), ': trouble creating work bundle'
-   call stop2(999)
-endif
+!!$omp parallel do schedule(static) private(ic)
+!do ic=1,mval%ndim
+!   mval%values(ic)=zero
+!end do
+mval%values = zero
+if (wbundle_c_init) then
+   if (wbundle_c%ndim /= grad%step(1)%ndim) call free_ensctl2state_ad_ws()
+end if
+if (.not. wbundle_c_init) then
+   call gsi_bundlecreate ( wbundle_c, grad%step(1), 'ensctl2state_ad work', istatus )
+   if(istatus/=0) then
+      write(6,*) trim(myname), ': trouble creating work bundle'
+      call stop2(999)
+   endif
+   wbundle_c_init = .true.
+end if
 
 do jj=1,ntlevs_ens
 
@@ -164,7 +196,11 @@ do jj=1,ntlevs_ens
             (jj==ibin_anl .and. tlnmc_option==2))  
 #endif /* TLNMC */
 
-   wbundle_c%values=zero
+  !!$omp parallel do schedule(static) private(ic)
+  !do ic=1,wbundle_c%ndim
+  !   wbundle_c%values(ic)=zero
+  !end do
+  wbundle_c%values = zero
 
 ! Get sv pointers here
 !  Get pointers to required state variables
@@ -277,18 +313,17 @@ do jj=1,ntlevs_ens
 !$omp end parallel sections
 
    if(dual_res) then
+      if (a_en_is_zero .and. jj == 1) then
+         do ic = 1, size(grad%aens, 2)
+            grad%aens(1, ic)%values = zero
+         end do
+      end if
       call ensemble_forward_model_ad_dual_res(wbundle_c,grad%aens(1,:),jj)
    else
-      call ensemble_forward_model_ad(wbundle_c,grad%aens(1,:),jj)
+      call ensemble_forward_model_ad(wbundle_c,grad%aens(1,:),jj, &
+                                     a_en_is_zero=(a_en_is_zero .and. jj == 1))
    end if
-
 end do
-
-call gsi_bundledestroy(wbundle_c,istatus)
-if (istatus/=0) then
-   write(6,*) trim(myname),': trouble destroying work bundle'
-   call stop2(999)
-endif
 
 if (nclouds>0) deallocate(clouds)
 
@@ -296,4 +331,26 @@ if (nclouds>0) deallocate(clouds)
 !call timer_fnl(trim(myname))
 
 return 
+end subroutine ensctl2state_ad_impl
+
+subroutine ensctl2state_ad(eval,mval,grad)
+  use control_vectors, only: control_vector
+  use gsi_bundlemod, only: gsi_bundle
+  use hybrid_ensemble_parameters, only: ntlevs_ens
+  implicit none
+  type(control_vector), intent(inout) :: grad
+  type(gsi_bundle)    , intent(inout) :: mval
+  type(gsi_bundle)    , intent(in   ) :: eval(ntlevs_ens)
+  call ensctl2state_ad_impl(eval,mval,grad,.false.)
 end subroutine ensctl2state_ad
+
+subroutine ensctl2state_ad_zero(eval,mval,grad)
+  use control_vectors, only: control_vector
+  use gsi_bundlemod, only: gsi_bundle
+  use hybrid_ensemble_parameters, only: ntlevs_ens
+  implicit none
+  type(control_vector), intent(inout) :: grad
+  type(gsi_bundle)    , intent(inout) :: mval
+  type(gsi_bundle)    , intent(in   ) :: eval(ntlevs_ens)
+  call ensctl2state_ad_impl(eval,mval,grad,.true.)
+end subroutine ensctl2state_ad_zero
